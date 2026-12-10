@@ -71,7 +71,8 @@ def run_job(cfg: Config, store: Store, job_id: int) -> int:
         # 실행 중에 사용자가 보낸 요청이 대기하고 있으면 끝내지 않고 같은 세션으로 한 번 더 실행한다.
         code = _run_turn(cfg, store, job_id)
         if code is not None:
-            # 작업은 이미 끝난 상태다 (사용자는 결과를 본다). 그 뒤에 비슷한 작업끼리 자동 묶음으로 묶는다.
+            # 작업은 이미 끝난 상태다 (사용자는 결과를 본다). 대기 요청까지 모두 처리한 이 실행의 차례들을
+            # 이 채팅 안의 시간순 묶음으로 나눈다 (차례마다 모델에게 직전 묶음에 이을지 새 묶음인지 묻는다).
             topics.classify_quietly(cfg, store, job_id)
             return code
 

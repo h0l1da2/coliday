@@ -22,16 +22,17 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Callable
 
-from rich.cells import cell_len
 from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.coordinate import Coordinate
+from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widget import Widget
 from textual.widgets import (
@@ -39,11 +40,14 @@ from textual.widgets import (
 )
 from textual.widgets.option_list import Option
 
-from coliday import gitops, guard, joblist, jobs, projects, remote, team, topics, turns
+from coliday import gitops, guard, joblist, jobs, projects, remote, team, textinput, topics, turns
 from coliday import scope as scopes
+from coliday.layoutkeys import LayoutKeysMixin, latin_key
+from coliday.safetext import printable
+from coliday.textinput import ImeInput
 from coliday.config import Config
 from coliday.jobs import STATUS_ICON, JobError, NotARepoError, WorktreeRemoveError
-from coliday.store import FOLLOW_UP, QUEUED, RESULT, Bundle, EventRow, Job, Store, TurnLink
+from coliday.store import FOLLOW_UP, QUEUED, RESULT, EventRow, Job, Phase, PhaseError, Store
 from coliday.turns import Turn
 
 _MAIN_ACTIONS = frozenset({
@@ -53,21 +57,26 @@ _MAIN_ACTIONS = frozenset({
 })
 POLL_SEC = 1.0
 DIFF_EVERY_TICKS = 2
+TYPING_QUIET_SEC = 1.0  # 마지막 글자 입력 뒤 이만큼은 '입력 중'으로 보고 1초 갱신을 미룬다
+MAX_DEFER_TICKS = 3  # 입력 중이어도 연속으로 미루는 최대 횟수 (계속 쳐도 화면 정보는 약 4초 안에 갱신된다)
+FULL_REFRESH_SEC = 10.0  # DB 가 그대로여도 이 간격으로는 다 다시 읽는다 (파일로만 바뀌는 표시: 폴더 없음·묶지 못함 등)
+_TIMELINE_TURNS = 8  # 타임라인에 처음 올리는 최근 차례 수. 이전 차례는 '더 보기' 로 이만큼씩 앞에 붙인다
+_ENV_BLOCKED = ".env 파일을 읽으려다 막혔습니다"  # worker 가 남기는 오류 이벤트의 글 (env 바 판정)
+# .env 허용을 기다리며 끝난 작업을 묻는 작은 창
+ENV_PROMPT_QUIET_SEC = 3.0  # 마지막 글자 입력 뒤 이만큼은 창을 띄우지 않는다 (조합 중인 한글을 창이 가로채지 않게)
+ENV_PROMPT_EXCERPT_LINES = 6  # 창에 보이는 에이전트의 이유 발췌 줄 수
+ENV_PROMPT_EXCERPT_CHARS = 400  # 발췌 글자 수 상한
+ENV_PROMPT_ARM_SEC = 1.0  # 창이 뜬 뒤(그리고 '정말 허용' 단계에 들어간 뒤) 이만큼은 키·클릭으로 허용되지 않는다
+ENV_PROMPT_BELL = False  # 창을 띄울 때 터미널 벨을 울릴지 (결과 알림도 벨을 쓰지 않는다)
+ENV_PROMPT_STARTUP_LIMIT = 20  # 시작할 때 '허용을 기다리는 작업' 을 찾아볼 최근 작업 수
 MAX_DIFF_CHARS = 300_000
 
 _FINISHED_LABEL = {"succeeded": "완료", "failed": "실패", "cancelled": "취소"}
 _OTHER_NAME = "기타"
 _BUNDLE_MAX_LINES = 30  # 묶음 패널의 그룹·파생 구역에 보이는 그룹 구성·자식 줄 수 (넘으면 '… 외 N개')
 _GROUP_MARK_CHARS = 8  # 작업 목록 요청 칸 앞 ▣그룹 표시에서 그룹 이름을 자르는 길이
-_BUNDLE_TURNS = 6  # 펼친 묶음에 보이는 차례 수 (묶음 전체에서 최근 것)
-_BUNDLE_EXTRA = 3  # 그 밖에 더 보이는 선택한 채팅의 차례 수
 _BUNDLE_MAX = 12  # 패널에 보이는 묶음 수 (넘으면 '… 묶음 N개 더')
-_LOOSE_MAX = 6  # 패널에 보이는 안 묶인 차례 수
-_ASK_LINES, _DID_LINES = 3, 2  # 패널의 차례 한 칸: 질문 줄 수, AI 가 한 일 줄 수 (넘으면 …)
-_OPEN_ASK_CHARS, _OPEN_REPORT_LINES = 2000, 25  # 차례를 펼쳤을 때 질문 글자 수, 보고 줄 수
-_SUMMARY_LINES = 2  # 펼친 묶음 제목 아래 요약 줄 수
 _BUNDLE_PAGE = 20  # 묶음 전체 보기에서 한 번에 읽는 차례 수
-_NEW_TOPIC = 0  # 묶음 선택 상자의 '새 묶음' (실제 묶음 번호는 1부터)
 _ASK_STYLE, _AI_STYLE = "cyan", "magenta"  # 내 질문과 AI 행동 (색은 보조: 기호·들여쓰기로도 구분된다)
 _STATE_STYLE = {
     "done": "green", "succeeded": "green", "failed": "bold red", "cancelled": "dim", "running": "bold yellow",
@@ -119,11 +128,11 @@ class NewJobScreen(ModalScreen[tuple[str, str, bool, bool, int | None] | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
             yield Label("새 작업", id="dialog-title")
-            yield Input(placeholder="팀장에게 시킬 일 (Enter 로 시작)", id="prompt")
+            yield ImeInput(placeholder="팀장에게 시킬 일 (Enter 로 시작)", id="prompt")
             if self._derive_from is not None:
                 yield Checkbox(f"선택한 작업 #{self._derive_from} 에서 파생 (그 변경 위에서 새 worktree·새 세션)",
                                self._derive, id="derive")
-            yield Input(value=self._default_dir, placeholder="프로젝트 디렉토리 (서버는 user@host:/경로)", id="dir")
+            yield ImeInput(value=self._default_dir, placeholder="프로젝트 디렉토리 (서버는 user@host:/경로)", id="dir")
             yield Checkbox("worktree 없이 이 디렉토리에서 직접 작업", id="no-worktree")
             # 기본은 막는다: 에이전트는 사람이 여기서 켠 작업에서만 .env 를 읽을 수 있다.
             yield Checkbox("이 작업에서 .env 파일 읽기 허용 (기본: 에이전트가 읽지 못하게 막음)", id="allow-env")
@@ -166,17 +175,18 @@ class NewJobScreen(ModalScreen[tuple[str, str, bool, bool, int | None] | None]):
 
 
 class ListMenuScreen(ModalScreen[str | None]):
-    """묶음 메뉴 (ctrl+b): 고정·그룹·파생·묶음(차례 옮기기 등). 결과는 고른 항목의 id 다."""
+    """묶음 메뉴 (ctrl+b): 고정·그룹·파생·묶음 정리, 또는 전체 보기의 차례 메뉴. 결과는 고른 항목의 id 다."""
 
     BINDINGS = [Binding("escape", "close", "닫기")]
 
-    def __init__(self, items: list[tuple[str, str, bool]]) -> None:
+    def __init__(self, items: list[tuple[str, str, bool]], title: str = "묶음 정리") -> None:
         super().__init__()
         self._items = items  # (id, 글, 쓸 수 있음)
+        self._title = title
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Label("묶음 정리", id="dialog-title")
+            yield Label(self._title, id="dialog-title")
             # 그룹 이름에 든 대괄호가 markup 으로 해석되지 않게 Text 로 넘긴다.
             yield OptionList(*(Option(Text(label), id=key, disabled=not ok) for key, label, ok in self._items),
                              id="list-menu")
@@ -206,7 +216,7 @@ class NameScreen(ModalScreen[str | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
             yield Label(Text(self._title), id="dialog-title")
-            yield Input(value=self._value, placeholder="그룹 이름", id="name")
+            yield ImeInput(value=self._value, placeholder="그룹 이름", id="name")
             yield Label("Enter 로 저장, Esc 로 닫기", classes="hint")
 
     def on_mount(self) -> None:
@@ -219,72 +229,6 @@ class NameScreen(ModalScreen[str | None]):
             self.notify("이름을 입력하세요.", severity="warning")
             return
         self.dismiss(name)
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-
-class TopicScreen(ModalScreen[tuple[int, str] | None]):
-    """묶음 이름을 바꾸거나(options 없음) 차례를 다른 묶음으로 옮긴다.
-
-    결과는 (묶음 번호, 이름)이고 새 묶음이면 번호가 _NEW_TOPIC(0) 이다.
-    """
-
-    BINDINGS = [Binding("escape", "close", "닫기")]
-
-    def __init__(self, title: str, name: str = "", options: list[tuple[str, int]] | None = None, current: int | None = None) -> None:
-        super().__init__()
-        self._title = title
-        self._name = name
-        self._options = options
-        self._current = current
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="dialog"):
-            yield Label(Text(self._title), id="dialog-title")
-            if self._options is not None:
-                # 묶음 이름에 든 대괄호가 markup 으로 해석되지 않게 Text 로 넘긴다.
-                choices = [*((Text(label), value) for label, value in self._options), (Text("새 묶음 만들기"), _NEW_TOPIC)]
-                value = self._current if any(v == self._current for _, v in choices) else _NEW_TOPIC
-                yield Select(choices, value=value, allow_blank=False, id="topic")
-            yield Input(value=self._name, placeholder="묶음 이름 (그 일을 짧게 요약)", id="name", max_length=topics.NAME_CHARS)
-            with Horizontal(id="dialog-buttons"):
-                yield Button("저장", variant="primary", id="save")
-                yield Button("취소", id="cancel")
-            yield Label("Tab 으로 칸 이동, 이름 칸에서 Enter 로 저장, Esc 로 닫기. 사람이 정한 것은 AI 가 다시 바꾸지 않습니다.", classes="hint")
-
-    def on_mount(self) -> None:
-        self._show_name()
-        (self.query_one("#topic", Select) if self._options is not None else self.query_one("#name", Input)).focus()
-
-    def _chosen(self) -> int:
-        return int(self.query_one("#topic", Select).value) if self._options is not None else _NEW_TOPIC  # type: ignore[arg-type]
-
-    def _show_name(self) -> None:
-        self.query_one("#name").display = self._chosen() == _NEW_TOPIC  # 이름은 새 묶음일 때만 받는다
-
-    @on(Select.Changed, "#topic")
-    def _topic_changed(self) -> None:
-        self._show_name()
-
-    @on(Input.Submitted)
-    def _submit(self) -> None:
-        self.action_save()
-
-    def action_save(self) -> None:
-        chosen = self._chosen()
-        name = " ".join(self.query_one("#name", Input).value.split())
-        if chosen == _NEW_TOPIC and not name:
-            self.notify("묶음 이름을 입력하세요.", severity="warning")
-            return
-        self.dismiss((chosen, name))
-
-    @on(Button.Pressed)
-    def _pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "save":
-            self.action_save()
-        else:
-            self.dismiss(None)
 
     def action_close(self) -> None:
         self.dismiss(None)
@@ -313,10 +257,11 @@ class TurnBlock(Vertical):
             yield Static(Text(_did_short(self.view), style="dim"), classes="ai-body")
 
 
-class BundleScreen(ModalScreen[topics.TurnView | None]):
-    """묶음 전체 보기: 묶음의 모든 차례를 대화처럼 (질문 전문 + AI 보고 전문). 최근 _BUNDLE_PAGE 차례부터 읽고 더 읽을 수 있다.
+class BundleScreen(ModalScreen[None]):
+    """묶음 전체 보기. 열 때 얻은 PhaseDetail을 앞에서부터 20개씩 보여 준다.
 
-    결과는 Enter 로 고른 차례다 (그 채팅으로 간다). load 는 모달을 연 때 만든 메모리 스냅샷만 읽는다.
+    ↑↓ 로 고른 차례에서 Enter·Ctrl+B 를 누르면 차례 메뉴(앞 묶음으로·뒤 묶음으로·이 차례부터 나누기)가 열린다.
+    메뉴 대상은 메뉴를 연 때의 묶음·차례와 이 창을 연 때의 revision 이다 (그사이 바뀌었으면 고치지 않고 알린다).
     """
 
     BINDINGS = [
@@ -324,67 +269,83 @@ class BundleScreen(ModalScreen[topics.TurnView | None]):
         # 차례 블록은 스크롤 영역 안에 있어 영역의 ↑↓(스크롤)보다 먼저 잡아야 한다.
         Binding("up", "move(-1)", "이전 차례", priority=True),
         Binding("down", "move(1)", "다음 차례", priority=True),
-        Binding("enter", "go", "그 채팅으로", priority=True),
+        Binding("enter", "go", "차례 메뉴", priority=True),
+        # 앱의 ctrl+b(묶음 메뉴)는 대화 상자가 떠 있으면 막히므로 여기서 받는다.
+        Binding("ctrl+b", "turn_menu", "차례 메뉴", priority=True, key_display="B"),
         Binding("ctrl+y", "copy", "복사", priority=True),
     ]
 
+    _HINT = "Esc 닫기 · ↑↓ 차례 고르기 · Enter/Ctrl+B 차례 메뉴(경계 옮기기·나누기) · Ctrl+Y 전체 복사 · 드래그하면 복사"
+
     def __init__(
-        self, bundle: Bundle, count: int, job_ids: tuple[int, ...],
-        load: Callable[[TurnLink | None], tuple[list[topics.TurnView], list[TurnLink]]],
-        report: Callable[[topics.TurnView], Widget | None], focus: tuple[int, int] | None = None,
+        self, detail: topics.PhaseDetail, report: Callable[[topics.TurnView], Widget | None], focus: int | None = None,
+        *, has_next: bool = False, on_turn_menu: Callable[[str, "_BundleTarget"], None] | None = None,
     ) -> None:
         super().__init__()
-        self._bundle = bundle
-        self._count = count
-        self._job_ids = job_ids
-        self._load = load  # 이 차례(None 이면 맨 처음)보다 오래된 차례 한 쪽 → (보일 차례, 읽은 링크)
+        self._detail = detail
+        self._bundle = detail.phase
+        self._count = len(detail.turns)
         self._make_report = report
         self._focus = focus
+        self._has_next = has_next  # 연 때 이 묶음 뒤에 묶음이 있었다 ("뒤 묶음으로")
+        self._on_turn_menu = on_turn_menu
         self._views: list[topics.TurnView] = []
-        self._oldest: TurnLink | None = None
         self._read = 0
 
     def compose(self) -> ComposeResult:
-        chats = " ".join(f"#{i}" for i in self._job_ids[:8]) + (f" 외 {len(self._job_ids) - 8}" if len(self._job_ids) > 8 else "")
         with Vertical(id="bundle-view"):
-            yield Label(Text(f"{self._bundle.name} · 차례 {self._count} · 채팅 {chats}", style="bold"), id="bv-title")
-            yield Static(Text(f"요약: {self._bundle.summary}" if self._bundle.summary else "요약: 아직 없습니다", style="dim"),
+            # 옛 DB 에 이미 저장된 이름·요약도 있으니 그릴 때 한 번 더 거른다
+            yield Label(Text(f"{self._bundle.position}. {printable(self._bundle.name)} · 차례 {self._count}", style="bold"),
+                        id="bv-title")
+            yield Static(Text(f"요약: {printable(self._bundle.summary)}" if self._bundle.summary else "요약: 아직 없습니다",
+                              style="dim"),
                          id="bv-summary")
             with VerticalScroll(id="bv-turns"):
-                yield Button("이전 차례 더 보기", id="bv-more")
-            yield Label("Esc 닫기 · ↑↓ 차례 이동 · Enter 그 채팅으로 · Ctrl+Y 전체 복사 · 드래그하면 복사", classes="hint", id="bv-hint")
+                yield Button("다음 차례 더 보기", id="bv-more")
+            yield Label(self._HINT, classes="hint", id="bv-hint")
 
     def on_mount(self) -> None:
         self._more()
+        # 처음 고를 차례가 첫 쪽 밖이면 (예: 경계를 고친 뒤 25번째 차례) 그 차례가 든 쪽까지 읽는다.
+        if self._focus is not None and any(v.turn.turn_id == self._focus for v in self._detail.turns):
+            while self._read < self._count and all(v.turn.turn_id != self._focus for v in self._views):
+                self._more()
         blocks = list(self.query(TurnBlock))
-        target = next((b for b in blocks if (b.view.turn.job_id, b.view.turn.turn_id) == self._focus), None)
-        target = target or (blocks[-1] if blocks else None)
+        target = next((b for b in blocks if b.view.turn.turn_id == self._focus), None)
+        target = target or (blocks[0] if blocks else None)
         if target is not None:
             target.focus()
             self.call_after_refresh(target.scroll_visible, animate=False, top=True)
 
     def _more(self) -> None:
-        """한 쪽(오래된 것)을 더 읽어 위에 붙인다. 화면은 시간 순서 (위가 오래된 것)."""
-        views, links = self._load(self._oldest)
-        if links:
-            self._oldest = links[-1]
-        self._read += len(links)
+        """스냅샷의 다음 쪽을 아래에 붙인다. 화면은 처음부터 시간순이다."""
+        views = list(self._detail.turns[self._read:self._read + _BUNDLE_PAGE])
+        self._read += len(views)
         scroll = self.query_one("#bv-turns", VerticalScroll)
         button = self.query_one("#bv-more", Button)
-        blocks = [TurnBlock(v, self._make_report(v)) for v in reversed(views)]
+        blocks = [TurnBlock(v, self._make_report(v)) for v in views]
         if blocks:
-            scroll.mount(*blocks, after=button)
-        self._views += views
+            scroll.mount(*blocks, before=button)
+        self._views.extend(views)
         left = max(0, self._count - self._read)
-        button.label = f"이전 차례 {min(left, _BUNDLE_PAGE)}개 더 보기 (남은 {left}개)"
-        button.display = bool(left) and bool(links)
+        button.label = f"다음 차례 {min(left, _BUNDLE_PAGE)}개 더 보기 (남은 {left}개)"
+        button.display = bool(left)
         running = any(v.turn.active for v in self._views)
-        hint = "Esc 닫기 · ↑↓ 차례 이동 · Enter 그 채팅으로 · Ctrl+Y 전체 복사 · 드래그하면 복사"
-        self.query_one("#bv-hint", Label).update(("실행 중인 차례가 있습니다 — 닫았다 열면 갱신 · " if running else "") + hint)
+        self.query_one("#bv-hint", Label).update(("실행 중인 차례가 있습니다 — 닫았다 열면 갱신 · " if running else "") + self._HINT)
 
     @on(Button.Pressed, "#bv-more")
     def _more_pressed(self) -> None:
+        """더 보기: 다음 쪽을 붙이고 새로 읽은 첫 차례를 고른다 (버튼이 숨으면 포커스가 갈 곳을 잃지 않게)."""
+        before = self._read
         self._more()
+        if self._read > before:
+            def focus_new() -> None:
+                blocks = self._blocks()
+                if before < len(blocks):
+                    blocks[before].focus()
+                    blocks[before].scroll_visible(animate=False, top=True)
+
+            self.call_after_refresh(focus_new)
 
     def _blocks(self) -> list[TurnBlock]:
         return list(self.query(TurnBlock))
@@ -394,17 +355,22 @@ class BundleScreen(ModalScreen[topics.TurnView | None]):
         if not blocks:
             return
         focused = self.focused
-        if focused in blocks:
+        button = self.query_one("#bv-more", Button)
+        if focused is button:
+            # 더 보기 버튼은 마지막 차례 아래에 있다: ↑ 는 마지막 차례로, ↓ 는 그대로
+            index = len(blocks) - 1 if step < 0 else -1
+        elif focused in blocks:
             index = blocks.index(focused) + step  # type: ignore[arg-type]
         else:
             index = len(blocks) - 1 if step < 0 else 0
-        if index < 0:
-            button = self.query_one("#bv-more", Button)
-            if button.display:
+        if index >= len(blocks) or (focused is button and step > 0):
+            if button.display:  # 읽은 마지막 차례에서 ↓: 더 보기 버튼으로 (Enter 면 다음 20개)
                 button.focus()
-                self.query_one("#bv-turns", VerticalScroll).scroll_home(animate=False)
+                button.scroll_visible(animate=False)
             return
-        block = blocks[min(index, len(blocks) - 1)]
+        if index < 0:
+            index = 0
+        block = blocks[index]
         block.focus()
         block.scroll_visible(animate=False, top=True)
 
@@ -413,25 +379,37 @@ class BundleScreen(ModalScreen[topics.TurnView | None]):
         if isinstance(focused, Button):
             focused.press()
         elif isinstance(focused, TurnBlock):
-            self.dismiss(focused.view)
+            self.action_turn_menu()
+
+    def turn_menu_items(self, view: topics.TurnView) -> list[tuple[str, str, bool]]:
+        """고른 차례의 경계 편집 항목. 쓸 수 없는 항목은 이유와 함께 흐리게 보인다."""
+        phase, index = self._bundle, view.turn.index
+        first, last = index == phase.start_index, index == phase.end_index
+        return [
+            ("phase_previous", f"{index}번째 차례를 앞 묶음으로" + ("" if phase.position > 1 else " (첫 묶음입니다)")
+             + ("" if first else " (묶음의 첫 차례만)"), first and phase.position > 1),
+            ("phase_next", f"{index}번째 차례를 뒤 묶음으로" + ("" if self._has_next else " (마지막 묶음입니다)")
+             + ("" if last else " (묶음의 마지막 차례만)"), last and self._has_next),
+            ("phase_split", f"{index}번째 차례부터 나누기 (새 이름 입력)" + (" (첫 차례에서는 나눌 수 없습니다)" if first else ""),
+             not first),
+        ]
+
+    def action_turn_menu(self) -> None:
+        focused = self.focused
+        if not isinstance(focused, TurnBlock):
+            self.notify("↑↓ 로 차례를 고른 뒤 메뉴를 여세요.", severity="warning")
+            return
+        view = focused.view
+        target = _BundleTarget(self._bundle.job_id, self._bundle, view, self._detail.revision)
+
+        def chosen(choice: str | None) -> None:
+            if choice and self._on_turn_menu is not None:
+                self._on_turn_menu(choice, target)
+
+        self.app.push_screen(ListMenuScreen(self.turn_menu_items(view), title="차례 정리"), chosen)
 
     def action_copy(self) -> None:
-        # 화면에는 최근 쪽만 위젯으로 만든다. 하지만 "전체 복사"는 아직 화면에
-        # 불러오지 않은 쪽도 저장소에서 페이지로 읽어 묶음 전체를 뜻해야 한다.
-        views = list(self._views)
-        before = self._oldest
-        read = self._read
-        while read < self._count:
-            older, links = self._load(before)
-            if not links:
-                break
-            before = links[-1]
-            read += len(links)
-            views.extend(older)
-        unique = {(v.turn.job_id, v.turn.turn_id): v for v in views}
-        ordered = sorted(
-            unique.values(), key=lambda v: (v.turn.asked_at, v.turn.job_id, v.turn.turn_id),
-        )
+        ordered = self._detail.turns
         text = f"■ {self._bundle.name}\n" + (f"요약: {self._bundle.summary}\n" if self._bundle.summary else "")
         text += "\n".join(_turn_plain(view) for view in ordered)
         self.app.copy_to_clipboard(text)
@@ -446,21 +424,26 @@ class JobTable(DataTable):
 
 
 class BundlePanel(OptionList):
-    """선택한 채팅의 차례가 든 묶음(일 단위)들. 기본은 묶음마다 `1. 이름` 한 줄이고, 내용은 제목을 클릭(Enter)해 전체 보기 창에서 본다.
+    """선택한 채팅의 묶음(한 채팅 안의 시간순 단계)들. 한 묶음은 제목 한 줄이고 Enter·클릭하면 전체 보기 창이 뜬다.
 
-    → 로 펼친 묶음만 그 아래에 차례별 내 질문과 AI 가 한 일을 보인다.
-
-    줄 id: 'b:묶음'(제목), 't:작업:차례'(묶인 차례), 'u:작업:차례'(아직 안 묶인 차례, 임시 묶음), 'more:묶음'(이전 차례),
-    'gd'(접힌 그룹·파생 구역 머리), 'm:/p:/c:번호'(그룹 구성·부모·자식 작업). 빈 줄·안내 줄은 고를 수 없다.
+    줄 id: 'b:묶음'(제목), 'loose'(아직 묶지 않은 차례 한 줄), 'bundle-more'(묶음 더 보기),
+    'gd'(접힌 그룹·파생 구역 머리), 'm:/p:/c:번호'(그룹 구성·부모·자식 작업). 메뉴 줄은 없다(Ctrl+B). 빈 줄·안내 줄은 고를 수 없다.
     단축키는 패널에 포커스가 있을 때만 동작한다 (프로젝트 목록의 ctrl+e·ctrl+x 와 겹치지 않는다).
     """
 
     BINDINGS = [
-        Binding("right", "app.bundle_fold(True)", "펼치기", key_display="→"),
-        Binding("left", "app.bundle_fold(False)", "접기", key_display="←"),
+        Binding("right", "app.bundle_fold(True)", "그룹·파생 펼치기", key_display="→"),
+        Binding("left", "app.bundle_fold(False)", "그룹·파생 접기", key_display="←"),
         Binding("ctrl+e", "app.bundle_rename_group", "그룹 이름", key_display="E"),
         Binding("ctrl+x", "app.bundle_ungroup", "그룹에서 빼기", key_display="X"),
     ]
+
+    def on_resize(self) -> None:
+        # 줄을 패널 너비로 자른다: 크기가 바뀌면(포커스로 3배 확대, 창 크기 변경) 바로 다시 그린다.
+        # 1초 갱신은 DB 가 그대로면 패널을 건너뛴다. 내용이 같으면 refresh_bundle 이 snapshot 비교로 그리지 않는다.
+        refresh = getattr(self.app, "refresh_bundle", None)
+        if refresh is not None:
+            refresh()
 
 
 class FolderLine(Static):
@@ -473,6 +456,20 @@ class FolderLine(Static):
     def on_click(self) -> None:
         if not self.screen.get_selected_text():  # 경로를 드래그해 복사하는 중이면 열지 않는다
             self.app.open_path(self._path)
+
+
+class TimelineMore(Static):
+    """타임라인 맨 위의 '이전 차례 더 보기' 줄. 클릭하거나 Tab 으로 와서 Enter 를 누르면 앞 차례를 더 올린다."""
+
+    can_focus = True
+    BINDINGS = [Binding("enter", "more", "이전 차례 더 보기", show=False)]
+
+    async def on_click(self) -> None:
+        if not self.screen.get_selected_text():  # 드래그해 복사하는 중이면 누른 것으로 보지 않는다
+            await self.app.timeline_more()  # type: ignore[attr-defined]
+
+    async def action_more(self) -> None:
+        await self.app.timeline_more()  # type: ignore[attr-defined]
 
 
 class ArtifactBar(Static):
@@ -525,8 +522,8 @@ class AddProjectScreen(ModalScreen[tuple[str, str, str] | None]):
         with Vertical(id="dialog"):
             yield Label(self._title, id="dialog-title")
             if not self._adding:
-                yield Input(value=self._directory, id="dir", disabled=True)
-                yield Input(value=self._name, placeholder="이름 (비우면 폴더 이름)", id="name")
+                yield ImeInput(value=self._directory, id="dir", disabled=True)
+                yield ImeInput(value=self._name, placeholder="이름 (비우면 폴더 이름)", id="name")
                 yield Label("Enter 로 저장, Esc 로 닫기", classes="hint")
                 return
             yield Select(
@@ -534,15 +531,15 @@ class AddProjectScreen(ModalScreen[tuple[str, str, str] | None]):
                 value=_LOCAL if host is None else _SSH, allow_blank=False, id="kind",
             )
             with Vertical(id="local-fields"):
-                yield Input(value=path if host is None else "", placeholder="프로젝트 디렉토리 (예: ~/work_dir/shop-be)", id="dir")
+                yield ImeInput(value=path if host is None else "", placeholder="프로젝트 디렉토리 (예: ~/work_dir/shop-be)", id="dir")
             with Vertical(id="ssh-fields"):
                 bare, _, port = (host or "").partition(":")
                 with Horizontal(id="ssh-address"):
-                    yield Input(value=bare, placeholder="서버 (예: dev@192.168.0.10, 또는 ~/.ssh/config 의 별칭)", id="host")
-                    yield Input(value=port, placeholder="포트 (22)", id="port", max_length=5)
-                yield Input(value=path if host is not None else "", placeholder="서버의 폴더 (예: /srv/shop, ~/shop)", id="remote-dir")
-                yield Input(password=True, placeholder="비밀번호 (키로 접속되면 비운다)", id="password")
-            yield Input(value=self._name, placeholder="이름 (비우면 폴더 이름)", id="name")
+                    yield ImeInput(value=bare, placeholder="서버 (예: dev@192.168.0.10, 또는 ~/.ssh/config 의 별칭)", id="host")
+                    yield ImeInput(value=port, placeholder="포트 (22)", id="port", max_length=5)
+                yield ImeInput(value=path if host is not None else "", placeholder="서버의 폴더 (예: /srv/shop, ~/shop)", id="remote-dir")
+                yield ImeInput(password=True, placeholder="비밀번호 (키로 접속되면 비운다)", id="password")
+            yield ImeInput(value=self._name, placeholder="이름 (비우면 폴더 이름)", id="name")
             yield Label("에이전트(claude, codex)는 이 컴퓨터에서 실행되고 SSH 로 서버의 파일을 읽고 고치고 명령을 실행한다: "
                         "서버에는 아무것도 설치하지 않아도 된다. 서버의 .env 는 읽지 못하게 막을 수 없다. "
                         "비밀번호는 한 번만 써서 이 컴퓨터의 SSH 키를 서버에 등록하고 저장하지 않는다 (그 뒤로는 키로 접속).",
@@ -626,7 +623,7 @@ class ModelScreen(ModalScreen[dict[str, str] | None]):
             with Horizontal(classes="model-row"):
                 yield Label("기본 에이전트", classes="model-role")
                 yield Select(engines, value=default_engine, allow_blank=False, id="default-engine", classes="engine")
-                yield Input(value=default_model, placeholder="모델 (비우면 기본 모델)", id="default-model")
+                yield ImeInput(value=default_model, placeholder="모델 (비우면 기본 모델)", id="default-model")
             yield Label("아래에서 따로 고르지 않은 역할은 기본 에이전트로 일한다. 모델 칸은 비우면 그 에이전트의 기본 모델.",
                         classes="hint")
             for i, role in enumerate(self._roles):  # 팀원 이름은 위젯 id 로 못 쓰는 문자가 있을 수 있어 순번을 쓴다
@@ -635,7 +632,7 @@ class ModelScreen(ModalScreen[dict[str, str] | None]):
                     yield Label("팀장 (lead)" if role == team.LEAD_ROLE else role, classes="model-role")
                     yield Select([("기본을 따름", _FOLLOW), *engines], value=engine, allow_blank=False,
                                  id=f"engine-{i}", classes="engine")
-                    yield Input(value=model, placeholder=self._placeholder(role), id=f"model-{i}")
+                    yield ImeInput(value=model, placeholder=self._placeholder(role), id=f"model-{i}")
             yield Label("모델 이름은 모두 소문자로, 띄어쓰기 없이 하이픈으로 쓴다. 예: gpt-6.1-sol, opus (GPT-6.1 Sol ✗)",
                         classes="hint")
             yield Label("에이전트 codex + 모델 gpt-6.1-sol 은 codex:gpt-6.1-sol 로 저장된다.  모델 칸에서 Enter 또는 저장 버튼.",
@@ -695,12 +692,12 @@ def _join_spec(engine: object, model: str) -> str:
 class TeamScreen(ModalScreen[None]):
     """팀 구성: 역할을 고르면 실행에 쓰이는 프롬프트가 아래에 보이고, 고치기·추가·빼기·되돌리기를 한다."""
 
-    # 한글 자모: 한글 입력 상태에서 누른 a/d/r/q.
+    # 한글 입력 상태에서 누른 ㅂ/ㅁ/ㅇ/ㄱ 도 q/a/d/r 로 동작한다 (layoutkeys: 앱이 한 곳에서 바꿔 찾는다).
     BINDINGS = [
-        Binding("escape,q,ㅂ", "close", "닫기"),
-        Binding("a,ㅁ", "add", "추가"),
-        Binding("d,ㅇ", "remove", "빼기"),
-        Binding("r,ㄱ", "reset", "기본값으로"),
+        Binding("escape,q", "close", "닫기"),
+        Binding("a", "add", "추가"),
+        Binding("d", "remove", "빼기"),
+        Binding("r", "reset", "기본값으로"),
     ]
 
     def __init__(self, cfg: Config) -> None:
@@ -857,13 +854,15 @@ class RoleEditScreen(ModalScreen[str | None]):
             title = "새 팀원" if self._role is None else ("팀장 지시문" if self._is_lead else f"{self._role} 고치기")
             yield Label(f"{title} (다음 실행부터 적용)", id="dialog-title")
             if self._role is None:
-                yield Input(placeholder="역할 이름 (영문·숫자·-, 예: qa)", id="role-name")
+                yield ImeInput(placeholder="역할 이름 (영문·숫자·-, 예: qa)", id="role-name")
             if not self._is_lead:
-                yield Input(value=self._definition.get("description") or "", id="role-description",
+                yield ImeInput(value=self._definition.get("description") or "", id="role-description",
                             placeholder="설명: 팀장이 이걸 보고 언제 맡길지 정한다 (예: 구현이 끝난 뒤 사용자 시나리오를 검수한다)")
-                yield Input(value=", ".join(tools) if tools else "", id="role-tools",
+                yield ImeInput(value=", ".join(tools) if tools else "", id="role-tools",
                             placeholder="도구를 쉼표로 (예: Read, Grep, Glob, Bash). 비우면 모든 도구. Edit·Write 가 없으면 코드를 못 고친다")
-            yield TextArea(self._definition.get("prompt") or "", id="role-prompt", soft_wrap=True)
+            prompt = TextArea(self._definition.get("prompt") or "", id="role-prompt", soft_wrap=True)
+            prompt.cursor_blink = False  # 입력칸과 같다: 깜빡일 때마다 다시 그려 조합 중인 한글 위로 화면을 쓴다
+            yield prompt
             if self._is_lead:
                 yield Label("{team} 자리에 팀원 목록(이름과 설명)이, {max_attempts} 자리에 최대 시도 횟수가 들어간다. "
                             "결과물 폴더 규칙은 자동으로 뒤에 붙는다.", classes="hint")
@@ -919,10 +918,10 @@ class RoleEditScreen(ModalScreen[str | None]):
 
 
 class ConfirmScreen(ModalScreen[bool]):
-    # ㅛ/ㅜ: 한글 입력 상태에서 누른 y/n.
+    # 한글 입력 상태에서 누른 ㅛ/ㅜ 도 y/n 으로 동작한다 (layoutkeys).
     BINDINGS = [
-        Binding("y,ㅛ", "answer(True)", "예"),
-        Binding("n,ㅜ,escape", "answer(False)", "아니오"),
+        Binding("y", "answer(True)", "예"),
+        Binding("n,escape", "answer(False)", "아니오"),
         Binding("left,up", "app.focus_previous", "이전", show=False),
         Binding("right,down", "app.focus_next", "다음", show=False),
     ]
@@ -950,29 +949,240 @@ class ConfirmScreen(ModalScreen[bool]):
         self.dismiss(value)
 
 
+def _env_need_excerpt(result: str | None) -> str:
+    """에이전트가 .env 가 필요하다며 적은 이유. NEED_MARKER 가 든 줄 뒤(같은 줄의 뒷부분 포함)의 빈 줄이 아닌 줄들.
+
+    최대 ENV_PROMPT_EXCERPT_LINES 줄, 합쳐 ENV_PROMPT_EXCERPT_CHARS 자까지이고 넘치면 끝에 '…' 를 붙인다. 마커가 없으면 ''.
+    """
+    lines = printable(result).splitlines()  # 터미널 제어 문자는 먼저 거른다
+    for index, line in enumerate(lines):
+        if guard.NEED_MARKER in line:
+            break
+    else:
+        return ""
+    tail = line.split(guard.NEED_MARKER, 1)[1].strip().lstrip("*_:：.-—· ").strip()  # 마크다운 꾸밈·구분 기호만 남으면 버린다
+    found = [tail] if tail else []
+    found += [text.strip() for text in lines[index + 1:] if text.strip()]
+    picked = found[:ENV_PROMPT_EXCERPT_LINES]
+    text = "\n".join(picked)
+    cut = len(found) > len(picked)
+    if len(text) > ENV_PROMPT_EXCERPT_CHARS:
+        text, cut = text[:ENV_PROMPT_EXCERPT_CHARS].rstrip(), True
+    return text + "…" if cut else text
+
+
+class _UnfocusableButton(Button):
+    """키보드 포커스를 받지 않는 버튼 (마우스로만 누른다). 방향키·Tab·Enter 가 버튼에 닿지 않게 한다.
+
+    clicked_at: 마지막 클릭 이벤트가 만들어진 시각 (Pressed 메시지는 처리할 때 만들어져 실제 클릭 시각이 아니다).
+    """
+
+    can_focus = False
+    clicked_at: float | None = None
+
+    async def _on_click(self, event: events.Click) -> None:
+        self.clicked_at = event.time
+        await super()._on_click(event)
+
+
+# 입력 이벤트(events.Key·Click 의 .time)와 같은 시계. Textual 이 메시지를 만들 때 쓰는 것으로 macOS·리눅스에서는
+# time.monotonic, 윈도에서는 perf_counter 다. 처리 시각이 아니라 이벤트가 생긴 시각으로 판단해야, 화면이 잠깐 멈췄다
+# 풀릴 때 쌓여 있던 키가 준비 시간을 지난 것처럼 들어오지 않는다.
+from textual._time import get_time as _event_clock  # noqa: E402
+
+_ENV_ALLOW_LABEL = "허용하고 이어서 진행 (a)"
+_ENV_KEYS_HINT = "a 허용 · v 작업 보기 · Esc·Enter 나중에. 나중에 골라도 그 작업을 선택하고 Ctrl+L 로 허용할 수 있습니다."
+
+
+def _env_confirm_label(ready: bool, enter_blocked: bool = False) -> str:
+    how = "클릭" if enter_blocked else "Enter"
+    return f"정말 허용 ({how})" if ready else f"정말 허용 ({ENV_PROMPT_ARM_SEC:g}초 후 {how})"
+
+
+def _env_confirm_hint(ready: bool, enter_blocked: bool = False) -> str:
+    if enter_blocked:
+        return ("Enter 가 너무 빨리 눌려 이번 확인에서는 Enter 로 허용하지 않습니다. "
+                + ("[정말 허용] 을 클릭하거나" if ready else f"{ENV_PROMPT_ARM_SEC:g}초 뒤 켜지는 [정말 허용] 을 클릭하거나")
+                + " a 를 다시 눌러 확인을 새로 시작하세요. 다른 키나 Esc 를 누르면 취소합니다.")
+    if ready:
+        return "한 번 더 확인합니다: Enter 를 누르거나 [정말 허용] 을 클릭하면 허용합니다. 다른 키나 Esc 를 누르면 취소합니다."
+    return (f"한 번 더 확인합니다: {ENV_PROMPT_ARM_SEC:g}초 뒤 버튼이 켜지면 Enter 나 클릭으로 허용합니다 "
+            "(그 전에 Enter 를 누르면 이번 확인에서는 Enter 로 허용할 수 없습니다). 다른 키나 Esc 를 누르면 취소합니다.")
+
+
+class EnvPromptScreen(ModalScreen[str | None]):
+    """작업이 .env 허용을 기다리며 끝났을 때 묻는 작은 창. 결과: 'allow'(허용하고 이어서) / 'view'(작업 보기) / None(나중에).
+
+    실수 키 한 번으로는 허용되지 않게 한다. 시간은 모두 입력 이벤트가 생긴 시각으로 판단한다 (_event_clock).
+    - 창이 뜬 뒤 ENV_PROMPT_ARM_SEC 안에 생긴 키·클릭은 버린다 (창이 뜨기 전에 쳐 둔 키, 다시 치기 시작한 첫 글자).
+    - 허용은 두 단계다: a(한글 자판 ㅁ) 또는 [허용] 클릭 → 버튼이 흐린 [정말 허용 (1초 후 Enter)] 로 바뀌고, 1초 뒤
+      [정말 허용 (Enter)] 로 켜진다. 켜진 뒤의 Enter·클릭만 허용한다.
+    - 켜지기 전에 Enter 가 한 번이라도 들어오면 그 확인 단계에서는 Enter 로 허용하지 않는다 (버튼은 [정말 허용 (클릭)] 으로
+      켜지고 클릭은 받는다). Enter 로 허용하려면 a 를 다시 눌러 확인을 새로 시작한다. a 다음 Enter 를 꾹 누르면 키 반복이
+      시작되기까지의 지연이 1초를 넘을 수 있어(OS 설정) 시간을 다시 세는 것만으로는 막지 못한다. ㅁ 이 조합 중이었다가
+      Enter 와 거의 같이 들어와도 확인은 풀리지 않는다 (a 를 다시 누르면 된다). 다른 글자 키·Esc 는 확인을 취소한다.
+    - 확인을 취소한 직후 ENV_PROMPT_ARM_SEC 안의 Enter 는 '나중에' 로 받지 않는다 (확인하려던 Enter 로 창이 닫히지 않게).
+    - 버튼은 키보드 포커스를 받지 않는다 (마우스로만 누른다): 방향키·Tab 으로 [허용] 에 가서 Enter 로 허용하는 길이 없다.
+    - 한 번 고르면(닫히는 중) 그 뒤에 들어온 키·클릭은 버린다.
+    키는 바인딩이 아니라 이 화면의 on_key 에서 모두 처리하고 멈춘다 (앱의 Tab 등 일반 바인딩으로 새지 않게).
+    """
+
+    def __init__(self, job: Job, where: str) -> None:
+        super().__init__()
+        self.job_id = job.id
+        self.finished_at = job.finished_at
+        self._where = printable(where)
+        first = printable(job.prompt).strip().splitlines()
+        title = first[0] if first else ""
+        self._title = title if len(title) <= 60 else title[:60] + "…"
+        self._excerpt = _env_need_excerpt(job.result)
+        self._shown_at: float | None = None  # 창이 뜬 시각 (_event_clock)
+        self._confirm_at: float | None = None  # 두 번째 확인 단계에 들어가게 한 입력의 시각 (None: 첫 단계)
+        self._enter_blocked = False  # 이번 확인 단계에서 켜지기 전 Enter 가 들어왔다: Enter 로는 허용하지 않는다 (클릭만)
+        self._cancelled_at: float | None = None  # 확인을 취소한 입력의 시각
+        self._ready_timer = None
+        self._decided = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            yield Label(Text(f"작업 #{self.job_id} 가 .env 읽기 허용을 기다립니다"), id="dialog-title")
+            yield Label(Text(f"위치: {self._where or '-'} · 제목: {self._title}"), id="env-prompt-job")
+            if self._excerpt:  # 에이전트가 쓴 글: 대괄호가 markup 으로 해석되지 않게 Text 로 그린다 (제어 문자는 걸렀다)
+                yield Label(Text(self._excerpt), id="env-prompt-reason")
+            yield Label("이 작업(세션)에만 적용됩니다. 읽은 내용은 에이전트의 모델(Claude·Codex)로 전달됩니다.", classes="hint")
+            with Horizontal(id="dialog-buttons"):
+                yield _UnfocusableButton(_ENV_ALLOW_LABEL, variant="warning", id="allow")
+                yield _UnfocusableButton("작업 보기 (v)", id="view")
+                yield _UnfocusableButton("나중에 (Esc)", variant="primary", id="later")
+            yield Label(_ENV_KEYS_HINT, classes="hint", id="env-prompt-keys")
+
+    def on_mount(self) -> None:
+        self._shown_at = _event_clock()
+
+    @property
+    def confirming(self) -> bool:
+        return self._confirm_at is not None
+
+    @staticmethod
+    def _within(since: float | None, at: float) -> bool:
+        """at 이 since 뒤 ENV_PROMPT_ARM_SEC 안인가 (since 가 없으면 False)."""
+        return since is not None and at - since < ENV_PROMPT_ARM_SEC
+
+    def _too_early(self, at: float) -> bool:
+        return self._shown_at is None or self._within(self._shown_at, at)
+
+    def _close(self, value: str | None) -> None:
+        if self._decided:
+            return
+        self._decided = True
+        self._stop_ready_timer()
+        self.dismiss(value)
+
+    def _stop_ready_timer(self) -> None:
+        if self._ready_timer is not None:
+            self._ready_timer.stop()
+            self._ready_timer = None
+
+    def _show_confirm(self, ready: bool) -> None:
+        button = self.query_one("#allow", Button)
+        button.label = _env_confirm_label(ready, self._enter_blocked)
+        button.variant = "error"
+        button.disabled = not ready  # 켜지기 전에는 흐리게 (클릭도 받지 않는다)
+        self.query_one("#env-prompt-keys", Label).update(_env_confirm_hint(ready, self._enter_blocked))
+
+    def _start_confirm(self, at: float) -> None:
+        """확인 단계를 (새로) 시작한다: Enter 금지를 풀고 준비 시간을 at 부터 센다. 이전 준비 타이머는 멈춘다."""
+        self._confirm_at = at
+        self._enter_blocked = False
+        self._stop_ready_timer()
+        delay = at + ENV_PROMPT_ARM_SEC - _event_clock()
+        if delay <= 0:
+            self._show_confirm(True)
+            return
+        self._show_confirm(False)
+        self._ready_timer = self.set_timer(delay, self._confirm_ready)
+
+    def _confirm_ready(self) -> None:
+        self._ready_timer = None
+        if self.confirming and not self._decided:
+            self._show_confirm(True)
+
+    def _cancel_confirm(self, at: float) -> None:
+        self._confirm_at = None
+        self._enter_blocked = False
+        self._cancelled_at = at
+        self._stop_ready_timer()
+        button = self.query_one("#allow", Button)
+        button.label = _ENV_ALLOW_LABEL
+        button.variant = "warning"
+        button.disabled = False
+        self.query_one("#env-prompt-keys", Label).update(_ENV_KEYS_HINT)
+
+    def on_key(self, event: events.Key) -> None:
+        event.stop()  # 앱의 일반 바인딩(Tab 등)으로 올라가지 않게. priority 바인딩(Ctrl+C 종료)은 이미 앞에서 처리됐다
+        event.prevent_default()
+        at = event.time
+        if self._decided or self._too_early(at):
+            return  # 닫히는 중이거나, 뜬 직후에 생긴 키 (창이 뜨기 전에 쳐 둔 키, 다시 치기 시작한 첫 글자)
+        key = latin_key(event.key) or event.key  # 한글 자판의 ㅁ·ㅍ·ㅜ 도 a·v·n 으로
+        if self.confirming:
+            if key == "enter":
+                if self._within(self._confirm_at, at):
+                    # 켜지기 전의 Enter: 이번 확인 단계에서는 Enter 로 허용하지 않는다. 시간을 다시 세는 것만으로는
+                    # Enter 를 꾹 누를 때 키 반복이 시작되기까지의 지연(OS 설정에 따라 1초 이상)을 막지 못한다.
+                    if not self._enter_blocked:
+                        self._enter_blocked = True
+                        self._show_confirm(not self._within(self._confirm_at, _event_clock()))
+                elif not self._enter_blocked:
+                    self._close("allow")
+                return  # 막힌 뒤의 Enter 는 무시한다 (클릭하거나 a 로 확인을 새로 시작한다)
+            if key == "a":
+                self._start_confirm(at)  # 확인을 새로 시작한다 (Enter 금지도 풀린다)
+                return
+            if key == "escape" or event.character is not None or "+" in key:
+                self._cancel_confirm(at)  # 다른 글자 키·Esc: 취소
+            return  # 글자가 없는 키(방향키, 수식키만 누름 등)는 그대로 둔다
+        if key == "a":
+            self._start_confirm(at)
+        elif key == "v":
+            self._close("view")
+        elif key == "enter":
+            if not self._within(self._cancelled_at, at):
+                self._close(None)  # 확인을 막 취소한 뒤의 Enter 는 '나중에' 로 받지 않는다
+        elif key in ("n", "escape"):
+            self._close(None)
+
+    @on(Button.Pressed)
+    def _pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        button = event.button
+        at = getattr(button, "clicked_at", None) or event.time
+        if self._decided or self._too_early(at):
+            return
+        if button.id == "allow":
+            if not self.confirming:
+                self._start_confirm(at)
+            elif not self._within(self._confirm_at, at):
+                self._close("allow")
+            return  # 켜지기 전에 생긴 클릭(빠른 더블클릭 등)으로는 허용하지 않는다
+        self._close("view" if button.id == "view" else None)
+
+
 @dataclasses.dataclass(frozen=True)
 class _BundleTarget:
-    """묶음 메뉴를 연 때 정한 대상 (메뉴가 열린 사이 패널이 다시 그려져도 이것에 적용한다)."""
+    """묶음·차례 메뉴를 연 때 정한 대상 (메뉴가 열린 사이 패널이 다시 그려져도 이것에 적용한다).
+
+    패널의 묶음 메뉴는 phase(하이라이트한 묶음 줄)만, 전체 보기의 차례 메뉴는 phase 와 turn(↑↓ 로 고른 차례)을 정한다.
+    """
 
     job_id: int | None
-    turn: topics.TurnView | None = None  # 옮길 차례
-    bundle: topics.BundleView | None = None  # 이름을 바꾸거나 전체 볼 묶음
-    chat: tuple[int, ...] = ()  # 이 채팅의 끝난 차례 (모두 옮기기)
-    waiting: tuple[topics.PendingJob, ...] = ()  # 안 묶인 차례가 있는 채팅
+    phase: Phase | None = None
+    turn: topics.TurnView | None = None
+    revision: int = 0
+    pending: object | None = None
 
 
-@dataclasses.dataclass(frozen=True)
-class _BundleReveal:
-    """전체 보기에서 고른 차례를 패널 미리보기 한도와 무관하게 계속 보여 주기 위한 메모리 값."""
-
-    view: topics.TurnView
-    bundle: Bundle
-    turn_count: int
-    job_ids: tuple[int, ...]
-    last_at: float
-
-
-class ColidayApp(App[None]):
+class ColidayApp(LayoutKeysMixin, App[None]):
     TITLE = "coliday"
     CSS = """
     #left { width: 3fr; }
@@ -987,6 +1197,8 @@ class ColidayApp(App[None]):
     #timeline .ai-head { padding-left: 4; margin-top: 1; }
     #timeline .ai-report { padding-left: 4; }
     .folder-line:hover { background: $primary; color: $text; }
+    .timeline-more { color: $accent; text-style: bold; margin-top: 1; }
+    .timeline-more:hover, .timeline-more:focus { background: $primary; color: $text; }
     #artifacts { height: auto; padding: 0 1; background: $boost; color: $text-muted; text-style: underline; display: none; }
     #artifacts.-shown { display: block; }
     #artifacts.-has { color: $success; }
@@ -1007,7 +1219,7 @@ class ColidayApp(App[None]):
     #prompt, #prompt:focus { border-left: none; border-right: none; }
     #projects:focus-within, #jobs:focus-within, #timeline:focus, #bundle:focus, #diff-pane:focus-within { border: round $warning; }
     NewJobScreen, AddProjectScreen, ModelScreen, TeamScreen, RoleEditScreen, ConfirmScreen, ListMenuScreen, NameScreen,
-    TopicScreen, BundleScreen {
+    BundleScreen, EnvPromptScreen {
         align: center middle;
     }
     #bundle-view { width: 92%; height: 92%; padding: 0 1; border: thick $primary; background: $surface; }
@@ -1032,6 +1244,10 @@ class ColidayApp(App[None]):
     ModelScreen #dialog { width: 96; }
     #dialog { width: 80; height: auto; max-height: 100%; overflow-y: auto; padding: 1 2; border: thick $primary; background: $surface; }
     ConfirmScreen #dialog Label { width: 100%; }  /* 긴 질문이 잘리지 않고 줄바꿈되게 */
+    EnvPromptScreen #dialog { border: thick $warning; }
+    EnvPromptScreen #dialog Label { width: 100%; }
+    #env-prompt-job { color: $text-muted; }
+    #env-prompt-reason { margin-top: 1; padding: 0 1; border-left: thick $warning; }
     #dialog Input, #dialog Checkbox, #dialog Select { margin-top: 1; }
     #local-fields, #ssh-fields, #ssh-address { height: auto; }
     #ssh-fields Input { margin-top: 0; }  /* 칸이 많다: 테두리만으로 구분해 낮은 터미널에서도 한 화면에 들어오게 */
@@ -1093,15 +1309,10 @@ class ColidayApp(App[None]):
         self._meta: dict[int, joblist.JobMeta] = {}
         self._groups: list[joblist.JobGroup] = []
         self._turn_cache = topics.TurnCache()  # 채팅별 차례 나누기 (바뀐 채팅만 다시 읽는다)
-        self._bundle_list: topics.BundleList | None = None  # 묶음 패널에 그린 것 (메뉴가 대상을 고를 때 쓴다)
-        self._bundle_open: dict[int, bool] = {}  # 사람이 → 로 펼치거나 접은 묶음 (없으면 접힘: 제목 한 줄. 메모리만)
-        self._turn_open: set[tuple[int, int]] = set()  # 펼친 차례 (작업, 차례)
+        self._bundle_list: topics.PhaseList | None = None
         self._bundle_limits: dict[int, int] = {}  # 채팅별 패널에 보이는 묶음 수(더 보기 상태)
-        self._loose_limits: dict[int, int] = {}  # 채팅별 패널에 보이는 미분류 차례 수
         self._gd_open = False  # 그룹·파생 구역을 펼쳤는가
-        self._panel_parent: dict[str, str] = {}  # 패널 줄 id → 그 줄이 든 묶음 제목 줄 id (← 로 접을 때)
-        self._panel_prefer: str | None = None  # 다음에 그릴 때 하이라이트할 줄 (다른 채팅의 차례로 이동했을 때)
-        self._panel_reveal: _BundleReveal | None = None  # 전체 보기에서 고른, 보통 미리보기 밖인 정확한 차례
+        self._panel_prefer: str | None = None  # 다음에 그릴 때 하이라이트할 줄 id
         self._width_retry = False  # 패널 너비를 몰라 그린 뒤 다시 그리기로 했다
         self._job_ids: set[int] = set()  # 목록에 있는 작업
         self._bundle_snapshot: tuple | None = None  # 묶음 패널에 그린 것 (바뀌었을 때만 다시 그린다)
@@ -1116,7 +1327,22 @@ class ColidayApp(App[None]):
         self._copied: str | None = None
         self._artifacts_text = ""
         self._env_state: tuple[bool, bool] | None = None  # (허용됨, 에이전트가 필요로 함)
+        self._env_blocked: tuple[int, bool] | None = None  # (작업, .env 를 읽으려다 막힌 오류가 있는가): 매 초 이벤트를 다 읽지 않게
         self._ticks = 0
+        self._typing_at = float("-inf")  # 마지막 글자 입력 시각 (monotonic): 입력 중에는 1초 갱신을 잠깐 미룬다
+        self._deferred_ticks = 0  # 입력 중이라 연속으로 미룬 1초 갱신 수
+        self._tick_stamp: tuple | None = None  # 지난 1초 갱신 때의 DB·목록 파일 상태: 같으면 DB 를 다시 읽지 않는다
+        self._full_at = 0.0  # 이 시각(monotonic)이 지나면 DB 가 그대로여도 다 다시 읽는다
+        # 타임라인 창: 긴 채팅은 최근 _TIMELINE_TURNS 차례만 위젯으로 올린다 (위젯 수만큼 키 입력·레이아웃이 느려진다).
+        self._timeline_bounds: list[int] = []  # 선택한 작업의 차례 경계 (이어서 시킨 요청 이벤트 id, 시간순)
+        self._timeline_hidden = 0  # 아직 올리지 않은 앞 차례 수
+        self._timeline_from_id = 0  # 올린 첫 이벤트 id (0: 처음부터 다 올림)
+        self._timeline_location: Widget | None = None  # 위치 줄 (앞 차례를 다 올리면 첫 요청을 그 위에 붙인다)
+        self._chat_input: Input | None = None
+        # .env 허용을 기다리며 끝난 작업을 묻는 창: 같은 결과((작업, 끝난 시각))로는 한 번만 묻는다 (메모리만)
+        self._env_prompted: set[tuple[int, float | None]] = set()
+        self._env_queue: deque[int] = deque()  # 물어볼 작업 (한 번에 창 하나)
+        self._env_queued_at: dict[int, float | None] = {}  # 대기열에 넣을 때의 끝난 시각 (그 사이 바뀌었으면 묻지 않는다)
 
     # ── 화면 구성 ────────────────────────────────────────────
     def compose(self) -> ComposeResult:
@@ -1135,7 +1361,7 @@ class ColidayApp(App[None]):
         # 입력 칸은 화면 너비를 다 쓰고 좌우 테두리가 없다: 한글을 조합하는 동안 터미널(macOS 터미널 등)이 조합 중인 글자를
         # 커서 자리에 끼워 넣어 그 줄의 오른쪽을 밀어내는데, 오른쪽에 테두리나 다른 패널이 있으면 그것이 튀어나와 보인다.
         # select_on_focus 를 끄지 않으면 포커스를 받을 때 전체 선택돼 다음 글자가 쓴 내용을 지운다.
-        yield Input(id="chat", select_on_focus=False)
+        yield ImeInput(id="chat", select_on_focus=False)
         yield Static("아래 단축키는 Ctrl 키를 누른 채로 입력합니다 (예: Ctrl+N 새 작업). 글자만 치면 채팅 입력으로 들어갑니다.", id="key-hint")
         yield Footer()
 
@@ -1162,6 +1388,7 @@ class ColidayApp(App[None]):
                 pass  # 원인은 refresh_projects 가 알린다
         self.refresh_projects(select=opened)  # 연 디렉토리가 속한 프로젝트를 고른다 (하위 폴더면 가장 가까운 상위)
         self._watch_others()
+        self._notify_env_waiting()
         self.refresh_jobs()
         self._update_chat_hint()
         # 늘 프로젝트부터 고르게 한다 (프로젝트가 없어도: 제목이 'Ctrl+G 로 추가' 를 알리고, 기타 줄만 있으면 Enter 로 들어간다).
@@ -1182,13 +1409,83 @@ class ColidayApp(App[None]):
     # ── 주기 갱신 ────────────────────────────────────────────
     @_while_open
     def _tick(self) -> None:
+        """1초 갱신. 입력 중이면 잠깐 미루고, DB·목록 파일이 그대로면 DB 를 다시 읽는 갱신을 건너뛴다.
+
+        건너뛰어도 경과 시간 칸, 선택한 작업의 새 이벤트·diff, 결과물 줄은 매번 본다 (DB 와 무관하게 바뀌거나 아주 가볍다).
+        """
+        if time.monotonic() - self._typing_at < TYPING_QUIET_SEC and self._deferred_ticks < MAX_DEFER_TICKS:
+            self._deferred_ticks += 1  # 조합 중인 글자 위로 화면을 쓰지 않게. 상한이 있어 계속 쳐도 멈추지는 않는다
+            return
+        self._deferred_ticks = 0
         self._ticks += 1
-        self.refresh_projects()
-        self._watch_others()
-        self.refresh_jobs()
+        now = time.monotonic()
+        version = self.store.data_version()  # 처음에 읽는다: 이 갱신 도중 다른 곳이 쓴 것은 다음 갱신이 본다
+        stamp = self._db_stamp(version)
+        full = stamp != self._tick_stamp or now >= self._full_at
+        if full:
+            self.refresh_projects()
+        if full or self._active:
+            self._watch_others()  # 실행 중 작업이 있으면 매번: worker 가 죽어도 DB 는 바뀌지 않는다 (정리는 여기서 쓴다)
+        if full or self._db_stamp(version) != stamp:  # 정리(reconcile)로 이 연결이 썼다
+            self.refresh_jobs()
+            self._update_chat_hint()
+            self._full_at = now + FULL_REFRESH_SEC
+        else:
+            self._refresh_ages()
         self._poll_selected()
-        self._update_chat_hint()
         self._update_artifacts()
+        if not self._close_stale_env_prompt():
+            self._drain_env_prompt()
+        self._tick_stamp = self._db_stamp(version)  # 이번 갱신에서 이 연결이 쓴 것은 이미 반영했다
+
+    def _db_stamp(self, version: int) -> tuple:
+        """1초 갱신이 다시 읽을지 정하는 값. 다른 연결의 커밋(data_version)·이 연결의 쓰기·목록 파일·보는 곳이 같으면 같다."""
+        try:
+            listed = self.cfg.projects_path.stat().st_mtime_ns
+        except OSError:
+            listed = None
+        return version, self.store.local_changes(), listed, self.scope, self.selected_id
+
+    def _refresh_ages(self) -> None:
+        """작업 목록의 경과 칸만 고친다 (DB 를 읽지 않는다: 시각은 DB 가 그대로여도 흐른다)."""
+        if not self._rows:
+            return
+        table = self.query_one("#jobs", DataTable)
+        now = time.time()
+        for job in self._rows:
+            key = str(job.id)
+            cells = self._row_snapshot.get(key)
+            if cells is None:
+                continue
+            age = jobs.ago(now - job.last_asked)
+            if cells[2] != age:
+                table.update_cell(key, "age", age)
+                self._row_snapshot[key] = (*cells[:2], age, *cells[3:])
+
+    def post_display_hook(self) -> None:
+        """화면을 터미널에 쓴 직후마다: 하드웨어 커서(= 터미널이 조합 중인 한글을 그리는 자리)를 입력칸의 실제 커서 칸에 둔다.
+
+        창 크기 변경·스크롤·대화 상자 열고 닫기 등 원인과 상관없이 여기 한 곳에서 맞춘다. 같으면 아무것도 하지 않는다.
+        """
+        if self.is_running:
+            textinput.sync_cursor(self, self.cursor_fallback)
+
+    @property
+    def cursor_fallback(self) -> Widget | str:
+        """메인 화면에서 입력칸이 아닌 곳에 포커스가 있을 때 하드웨어 커서를 둘 곳 (채팅 입력). 렌더마다 찾지 않게 기억한다."""
+        chat = self._chat_input
+        if chat is None or not chat.is_attached:
+            try:
+                chat = self._chat_input = self.screen_stack[0].query_one("#chat", Input)
+            except (NoMatches, IndexError):  # 아직 구성 전·종료 중
+                return "#chat"
+        return chat
+
+    @on(Input.Changed)
+    @on(TextArea.Changed)
+    def _typed(self) -> None:
+        """어느 화면의 입력칸이든 글이 바뀌면 입력 중으로 본다 (조합 중에는 앱이 키를 받지 못해 확정 시각으로 판단한다)."""
+        self._typing_at = time.monotonic()
 
     def _project_paths(self) -> list[str]:
         return [path for path, _ in self._projects or []]
@@ -1300,6 +1597,7 @@ class ColidayApp(App[None]):
             if job.is_terminal and where != self.scope:  # 보고 있는 프로젝트의 작업은 목록에서 바로 보인다
                 self.notify(f"{self._scope_name(where)}: 작업 #{job.id} {_FINISHED_LABEL.get(job.status, job.status)}",
                             severity="error" if job.status == "failed" else "information", timeout=6, markup=False)
+            self._env_prompt_candidate(job)  # 모든 프로젝트: .env 허용을 기다리며 끝났으면 묻는다
         self._show_run_counts()
 
     def _set_scope(self, key: str | None) -> None:
@@ -1441,9 +1739,7 @@ class ColidayApp(App[None]):
             job_id: item if item.group_id is None or item.group_id in visible else dataclasses.replace(item, group_id=None)
             for job_id, item in self.store.job_meta().items()
         }
-        # 묶음은 목록에 표시하지 않는다 (차례마다 어느 묶음엔가 들어간다). 묶음 패널과 메뉴만 쓴다.
-        # 옛 버전이 남긴 채팅 단위 묶음을 차례 단위로 옮긴다 (할 일이 없으면 확인 쿼리 하나).
-        self.store.sync_legacy()
+        # 묶음은 목록에 표시하지 않는다. 새 채팅별 단계 표는 묶음 패널과 메뉴에서만 읽는다.
         rows = joblist.ordered(listed, self._meta)
         self._rows = rows
         self._job_ids = {j.id for j in rows}
@@ -1557,6 +1853,8 @@ class ColidayApp(App[None]):
     def _clear_selection(self) -> None:
         self.selected_id = None
         self._diff_text = None
+        self._timeline_hidden = 0
+        self._timeline_location = None
         log = self.query_one("#timeline")
         log.remove_children()
         log.border_title = "타임라인"
@@ -1572,19 +1870,33 @@ class ColidayApp(App[None]):
         self.selected_id = job_id
         self._last_event_id = 0
         self._result_shown = False
-        self._result_event_seen = False
         self._last_status = None
         self._diff_text = None
+        self._env_blocked = None
         log = self.query_one("#timeline", VerticalScroll)
         log.remove_children()
         self.call_after_refresh(log.scroll_end, animate=False)  # 최신 내용부터 보여준다. 이전 내용은 위로 올려 본다
         job = self.store.get_job(job_id)
+        # 타임라인은 최근 차례만 올리므로 '보고 이벤트가 있었는가'는 이벤트를 읽어 보며 알 수 없다: 따로 묻는다.
+        self._result_event_seen = self.store.has_result_event(job_id)
         log.border_title = f"타임라인 #{job.id}"
         where = Text(f"위치: {job.workdir}" + (f"  (브랜치 {job.branch})" if job.branch else ""), style="dim")
         local = None if remote.is_remote(job.workdir or job.repo) else job.workdir
-        first = _ask_block(job.created_at, job.prompt)
-        first.add_class("-first")
-        self._timeline_write(first, FolderLine(where.append("  ← 클릭하면 폴더 열기"), local) if local else where)
+        location = FolderLine(where.append("  ← 클릭하면 폴더 열기"), local) if local else Static(where)
+        self._timeline_location = location
+        # 차례 경계: 내 질문 블록이 되는 이어서 시킨 요청 (_event_items 와 같은 기준)
+        self._timeline_bounds = [
+            ev.id for ev in self.store.turn_events(job_id) if ev.kind == FOLLOW_UP and turns.question_text(ev.message)
+        ]
+        self._timeline_hidden = max(0, len(self._timeline_bounds) + 1 - _TIMELINE_TURNS)
+        self._timeline_from_id = self._timeline_bounds[self._timeline_hidden - 1] if self._timeline_hidden else 0
+        if self._timeline_hidden:
+            self._timeline_write(location, TimelineMore(self._more_label(), classes="timeline-more"))
+            self._last_event_id = self._timeline_from_id - 1  # 첫 이벤트부터 아래로 붙인다
+        else:
+            first = _ask_block(job.created_at, job.prompt)
+            first.add_class("-first")
+            self._timeline_write(first, location)
         self.query_one("#diff-pane").border_title = f"변경 사항 #{job.id}"
         self.query_one("#diff", Static).update("diff 계산 중…")
         self._poll_selected(force_diff=True)
@@ -1601,25 +1913,9 @@ class ColidayApp(App[None]):
             return
         new_events = self.store.events(job.id, after_id=self._last_event_id)
         if new_events:
-            # 연달아 온 이벤트는 위젯 하나로 묶는다 (이벤트마다 위젯을 만들면 긴 작업에서 느려진다).
-            items: list[Text | Widget] = []
-            lines: list[Text] = []
-            for ev in new_events:
-                question = turns.question_text(ev.message) if ev.kind == FOLLOW_UP else ""
-                if ev.kind != RESULT and not question:
-                    lines.append(_event_line(ev))
-                    continue
-                if lines:
-                    items.append(Text("\n").join(lines))
-                    lines = []
-                if question:  # 사람이 이어서 시킨 요청: 내 질문 블록
-                    items.append(_ask_block(ev.ts, question))
-                    continue
-                self._result_event_seen = True
-                items += [_ai_head(ev.ts), self._report(job, ev.message, "ai-report")]
-            if lines:
-                items.append(Text("\n").join(lines))
-            self._timeline_write(*items)
+            if any(ev.kind == "error" and _ENV_BLOCKED in ev.message for ev in new_events):
+                self._env_blocked = (job.id, True)
+            self._timeline_write(*self._event_items(job, new_events))
             self._last_event_id = new_events[-1].id
         if not job.is_terminal:
             self._result_shown = False  # 이어서 시킨 작업은 끝나면 결과를 다시 보여준다
@@ -1637,6 +1933,75 @@ class ColidayApp(App[None]):
         self._last_status = job.status
         if force_diff or just_finished or (not job.is_terminal and self._ticks % DIFF_EVERY_TICKS == 0):
             self._load_diff(job.id, job.workdir, job.base_commit)
+
+    def _event_items(self, job: Job, events: list[EventRow]) -> list[Text | Widget]:
+        """이벤트를 타임라인에 올릴 것으로. 연달아 온 이벤트는 한 덩어리로 묶는다 (이벤트마다 위젯을 만들면 긴 작업에서 느려진다)."""
+        items: list[Text | Widget] = []
+        lines: list[Text] = []
+        for ev in events:
+            question = turns.question_text(ev.message) if ev.kind == FOLLOW_UP else ""
+            if ev.kind != RESULT and not question:
+                lines.append(_event_line(ev))
+                continue
+            if lines:
+                items.append(Text("\n").join(lines))
+                lines = []
+            if question:  # 사람이 이어서 시킨 요청: 내 질문 블록
+                items.append(_ask_block(ev.ts, question))
+                continue
+            self._result_event_seen = True
+            items += [_ai_head(ev.ts), self._report(job, ev.message, "ai-report")]
+        if lines:
+            items.append(Text("\n").join(lines))
+        return items
+
+    def _more_label(self) -> Text:
+        hidden = self._timeline_hidden
+        return Text(f"▲ 이전 차례 {hidden}개 더 있음 — {min(hidden, _TIMELINE_TURNS)}개 더 보기 (클릭 또는 Enter)")
+
+    async def timeline_more(self) -> None:
+        """타임라인 앞에 이전 차례를 _TIMELINE_TURNS 개 더 올린다. 보던 자리는 그대로 둔다 (위에 붙은 만큼 스크롤을 내린다)."""
+        job_id = self.selected_id
+        if job_id is None or not self._timeline_hidden:
+            return
+        log = self.query_one("#timeline", VerticalScroll)
+        more = next(iter(log.query(TimelineMore)), None)
+        if more is None:
+            return
+        try:
+            job = self.store.get_job(job_id)
+        except KeyError:
+            return
+        hi = self._timeline_from_id
+        hidden = max(0, self._timeline_hidden - _TIMELINE_TURNS)
+        lo = self._timeline_bounds[hidden - 1] if hidden else 0
+        events = self.store.events_between(job_id, max(0, lo - 1), hi)
+        widgets = [item if isinstance(item, Widget) else Static(item) for item in self._event_items(job, events)]
+        # 다음 차례 덩어리가 겹치지 않게 상태를 먼저 바꾼다 (여러 번 눌러도 순서대로 붙는다).
+        self._timeline_hidden, self._timeline_from_id = hidden, lo
+        siblings = list(log.children)
+        anchor = siblings[siblings.index(more) + 1] if siblings.index(more) + 1 < len(siblings) else None
+        gap = (anchor.virtual_region.y - log.scroll_y) if anchor is not None else 0
+        mounts = [log.mount_all(widgets, after=more)] if widgets else []
+        if not hidden:  # 처음까지 다 올렸다: 창을 쓰지 않을 때와 같은 모양 (첫 요청 → 위치 → 이벤트)
+            first = _ask_block(job.created_at, job.prompt)
+            first.add_class("-first")
+            location = self._timeline_location
+            if location is not None and location.parent is log:
+                mounts.append(log.mount(first, before=location))
+            if more.has_focus:
+                log.focus()
+            mounts.append(more.remove())
+        else:
+            more.update(self._more_label())
+        for awaitable in mounts:
+            await awaitable  # Markdown 보고는 마운트하면서 블록을 채운다: 다 채운 뒤에 높이를 잰다
+
+        def keep_place() -> None:
+            if anchor is not None and anchor.parent is log and self.selected_id == job_id:
+                log.scroll_to(y=anchor.virtual_region.y - gap, animate=False, immediate=True)
+
+        self.call_after_refresh(keep_place)
 
     @_while_open
     def _check_update(self) -> None:
@@ -1658,7 +2023,7 @@ class ColidayApp(App[None]):
             text = jobs.link_paths(text, jobs.local_workdir(self.cfg, job), within, [str(self.cfg.artifacts_dir(job.id))])
         except Exception:  # 링크를 못 만들어도 보고는 보여야 한다
             pass
-        return Markdown(text, open_links=False, classes=classes)
+        return Markdown(printable(text), open_links=False, classes=classes)  # 에이전트 보고의 터미널 제어 문자를 거른다
 
     @on(Markdown.LinkClicked)
     @_while_open
@@ -1695,10 +2060,7 @@ class ColidayApp(App[None]):
                 job = None
             if job is not None:
                 allowed = self.store.allow_env(job.id)
-                needed = not allowed and (
-                    guard.NEED_MARKER in (job.result or "")
-                    or any(e.kind == "error" and ".env 파일을 읽으려다 막혔습니다" in e.message for e in self.store.events(job.id))
-                )
+                needed = not allowed and (guard.NEED_MARKER in (job.result or "") or self._env_was_blocked(job.id))
                 state = (allowed, needed)
         if state == self._env_state:
             return
@@ -1718,6 +2080,12 @@ class ColidayApp(App[None]):
             bar.update(Text(text))
         if was_shown != (state is not None):
             self.refresh_bindings()
+
+    def _env_was_blocked(self, job_id: int) -> bool:
+        """에이전트가 .env 를 읽으려다 막힌 적이 있는가. 작업마다 한 번만 DB 에 묻고, 그 뒤는 새 이벤트(_poll_selected)로 안다."""
+        if self._env_blocked is None or self._env_blocked[0] != job_id:
+            self._env_blocked = (job_id, self.store.has_event(job_id, "error", _ENV_BLOCKED))
+        return self._env_blocked[1]
 
     def action_env_access(self) -> None:
         if self.selected_id is None:
@@ -1746,6 +2114,105 @@ class ColidayApp(App[None]):
             "이 작업(세션)에만 적용됩니다. 읽은 내용은 에이전트의 모델(Claude·Codex)로 전달됩니다.\n"
             "실행 중이면 그 실행이 .env 때문에 멈췄을 때만 허용된 상태로 이어서 진행합니다."
         ), decided)
+
+    # ── .env 허용을 기다리며 끝난 작업 묻기 ───────────────────
+    def _env_waiting(self, job: Job) -> bool:
+        """끝났고, 에이전트가 .env 허용이 필요하다고 멈췄고, 아직 허용하지 않은 작업인가."""
+        return job.is_terminal and guard.NEED_MARKER in (job.result or "") and not self.store.allow_env(job.id)
+
+    def _env_prompt_candidate(self, job: Job) -> None:
+        """방금 끝난 작업이 .env 허용을 기다리면 물어볼 대기열에 넣는다. 같은 결과(끝난 시각)로는 한 번만 넣는다.
+
+        실행 중에 .env 읽기가 막힌 것(차단 이벤트)만으로는 넣지 않는다: 에이전트는 .env 없이 할 수 있는 일을 계속한다.
+        """
+        key = (job.id, job.finished_at)
+        if key in self._env_prompted or not self._env_waiting(job):
+            return
+        self._env_prompted.add(key)
+        self._env_queued_at[job.id] = job.finished_at
+        if job.id not in self._env_queue:
+            self._env_queue.append(job.id)
+
+    def _env_prompt_still_needed(self, job_id: int, finished_at: float | None) -> bool:
+        """그 사이 지워지거나, 허용됐거나, 이어서 실행돼 끝난 시각이 바뀌었으면 False."""
+        try:
+            job = self.store.get_job(job_id)
+        except KeyError:
+            return False
+        return job.finished_at == finished_at and self._env_waiting(job)
+
+    def _drain_env_prompt(self) -> None:
+        """대기열의 작업을 하나 묻는다. 입력 중이거나 다른 창이 떠 있으면 다음 1초 갱신으로 미룬다."""
+        if not self._env_queue:
+            return
+        if time.monotonic() - self._typing_at < ENV_PROMPT_QUIET_SEC:
+            return  # 계속 치고 있으면 계속 미룬다: 창은 급하지 않고 env 줄이 이미 알린다
+        if len(self.screen_stack) > 1 or isinstance(self.screen, ModalScreen):
+            return
+        while self._env_queue:
+            job_id = self._env_queue.popleft()
+            finished_at = self._env_queued_at.pop(job_id, None)
+            if not self._env_prompt_still_needed(job_id, finished_at):
+                continue
+            try:
+                job = self.store.get_job(job_id)
+            except KeyError:  # 방금 확인한 뒤 다른 곳에서 지웠다
+                continue
+            where = self._scope_name(scopes.scope_of(job, self._project_paths(), self._worktrees))
+            self.push_screen(EnvPromptScreen(job, where),
+                             lambda choice, job_id=job_id, finished_at=finished_at:
+                             self._env_prompt_decided(job_id, finished_at, choice))
+            if ENV_PROMPT_BELL:
+                self.bell()
+            return
+
+    def _close_stale_env_prompt(self) -> bool:
+        """떠 있는 묻는 창의 작업이 그 사이 허용·삭제·재실행됐으면 조용히 닫는다. 닫았으면 True."""
+        screen = self.screen
+        if not isinstance(screen, EnvPromptScreen):
+            return False
+        if self._env_prompt_still_needed(screen.job_id, screen.finished_at):
+            return False
+        screen.dismiss(None)
+        try:  # 두 갱신 사이에 이어서 실행되고 또 허용을 기다리며 끝났으면 새 결과로 다시 묻는다
+            self._env_prompt_candidate(self.store.get_job(screen.job_id))
+        except KeyError:
+            pass
+        return True
+
+    def _env_prompt_decided(self, job_id: int, finished_at: float | None, choice: str | None) -> None:
+        if choice == "view":
+            self._jump_to(job_id)  # 다른 프로젝트의 작업이면 그 프로젝트로 옮긴다. 허용은 env 줄·Ctrl+L 로
+            return
+        if choice != "allow":
+            return  # 나중에: 같은 결과로는 다시 묻지 않는다
+        if not self._env_prompt_still_needed(job_id, finished_at):
+            try:
+                job = self.store.get_job(job_id)
+            except KeyError:
+                self.notify(f"작업 #{job_id} 은(는) 그사이 지워졌습니다.", severity="warning", markup=False)
+                return
+            if self.store.allow_env(job_id):
+                self.notify(f"작업 #{job_id} 은(는) 이미 .env 읽기를 허용한 상태입니다.", timeout=8, markup=False)
+            elif not job.is_terminal or job.finished_at != finished_at:
+                self.notify(f"작업 #{job_id} 이(가) 그사이 다시 실행돼 허용하지 않았습니다. 필요하면 그 작업을 골라 Ctrl+L.",
+                            severity="warning", timeout=8, markup=False)
+            return
+        try:
+            message = jobs.set_env_access(self.cfg, self.store, job_id, True)
+        except (JobError, KeyError) as exc:
+            self.notify(str(exc), severity="error", timeout=8, markup=False)
+            return
+        self.notify(message, timeout=8, markup=False)
+        self._update_env_bar()
+        self.refresh_jobs()
+
+    def _notify_env_waiting(self) -> None:
+        """시작할 때 이미 .env 허용을 기다리는 작업이 있으면 한 번 알린다 (창은 띄우지 않는다)."""
+        waiting = [job.id for job in self.store.list_jobs(ENV_PROMPT_STARTUP_LIMIT) if self._env_waiting(job)]
+        if waiting:
+            ids = ", ".join(f"#{job_id}" for job_id in sorted(waiting))
+            self.notify(f"작업 {ids} 가 .env 허용을 기다립니다 (그 작업을 골라 Ctrl+L)", timeout=10, markup=False)
 
     def _update_artifacts(self) -> None:
         self._update_env_bar()
@@ -2076,7 +2543,7 @@ class ColidayApp(App[None]):
             return
 
         def done(ok: bool | None) -> None:
-            if ok and jobs.cancel(self.store, self.store.get_job(job.id)):
+            if ok and jobs.cancel(self.store, self.store.get_job(job.id), self.cfg):
                 self.notify(f"작업 #{job.id} 취소했습니다.")
                 self.refresh_jobs()
 
@@ -2154,15 +2621,22 @@ class ColidayApp(App[None]):
         elif not self._width_retry:  # 처음 보일 때는 아직 너비를 모른다: 그린 뒤 한 번만 더 맞춘다 (그 뒤는 1초 갱신)
             self._width_retry = True
             self.call_after_refresh(self.refresh_bundle)
-        options = self._bundle_options(job_id, width - 1 if width > 0 else 60)
+        try:
+            options = self._bundle_options(job_id, width - 1 if width > 0 else 60)
+        except PhaseError as exc:
+            self._bundle_list = None
+            options = [
+                (None, Text(f"◌ 묶지 못함 · {exc}", style="bold red"), False),
+                *self._group_rows(job_id),
+            ]  # 메뉴 줄은 두지 않는다: 메뉴는 Ctrl+B 로 연다
         pinned = self._meta.get(job_id, joblist.JobMeta()).pinned
         view = self._bundle_list
-        count = (len(view.bundles) + view.more + len(view.loose)) if view is not None else 0
-        title = f"묶음 · #{job_id} 의 일 {count}개" + (" · 📌 고정" if pinned else "")
-        subtitle = "↑↓ 이동 · Enter 이동/전체 보기 · →← 펼치기/접기 · Ctrl+B 메뉴"
+        count = (len(view.phases) + view.more) if view is not None else 0
+        title = f"묶음 · #{job_id}의 단계 {count}개" + (" · 📌 고정" if pinned else "")
+        subtitle = "↑↓ 이동 · Enter·클릭 전체 보기 · Ctrl+B 메뉴"
         if self._marked:
             subtitle = f"고른 {len(self._marked)}개에 적용(메뉴) · " + subtitle
-        snapshot = (job_id, tuple(options), title, subtitle)
+        snapshot = (job_id, view.revision if view is not None else None, tuple(options), title, subtitle)
         if snapshot == self._bundle_snapshot:
             return
         self._bundle_snapshot = snapshot
@@ -2207,129 +2681,49 @@ class ColidayApp(App[None]):
         return f"(프로젝트 {self._scope_name(where)})"
 
     def _bundle_options(self, job_id: int, width: int) -> list[tuple[str | None, Text, bool]]:
-        """묶음 패널의 줄: (option id, 글, 고를 수 있음).
-
-        선택한 채팅의 일(묶음과 아직 안 묶인 차례)을 오래된 것부터 한 줄씩 → 그룹·파생 구역(접힘).
-        묶음은 `1. 이름` 처럼 번호와 이름만 보인다 (번호는 이 채팅에서 다룬 순서). 내용은 제목을 클릭(Enter)해 전체 보기 창에서 본다.
-        """
-        view = topics.panel_bundles(
-            self.store, job_id, recent=_BUNDLE_TURNS, extra=_BUNDLE_EXTRA,
-            max_bundles=self._bundle_limits.get(job_id, _BUNDLE_MAX), cache=self._turn_cache,
+        """선택한 채팅의 묶음을 처음부터 시간순으로 한 줄씩 만든다 (차례·요약은 전체 보기에서 본다)."""
+        view = topics.panel_phases(
+            self.store, job_id, per_phase=0,
+            max_phases=self._bundle_limits.get(job_id, _BUNDLE_MAX), cache=self._turn_cache,
         )
-        reveal = self._panel_reveal
-        if reveal is not None and reveal.view.turn.job_id == job_id and reveal.view.link is not None:
-            bundles = list(view.bundles)
-            index = next((i for i, item in enumerate(bundles) if item.bundle.id == reveal.bundle.id), None)
-            if index is None:
-                bundles.insert(0, topics.BundleView(
-                    reveal.bundle, reveal.turn_count, reveal.job_ids, (reveal.view,),
-                    max(0, reveal.turn_count - 1), reveal.last_at,
-                ))
-                view = dataclasses.replace(view, bundles=tuple(bundles), more=max(0, view.more - 1))
-            else:
-                item = bundles[index]
-                key = (reveal.view.turn.job_id, reveal.view.turn.turn_id)
-                if all((tv.turn.job_id, tv.turn.turn_id) != key for tv in item.turns):
-                    shown = sorted(
-                        (*item.turns, reveal.view),
-                        key=lambda tv: (tv.turn.asked_at, tv.turn.job_id, tv.turn.turn_id), reverse=True,
-                    )
-                    bundles[index] = dataclasses.replace(
-                        item, turns=tuple(shown), hidden=max(0, item.turn_count - len(shown)),
-                    )
-                    view = dataclasses.replace(view, bundles=tuple(bundles))
         self._bundle_list = view
-        self._panel_parent = {}
         options: list[tuple[str | None, Text, bool]] = []
-        # 묶음과 안 묶인 차례를 이 채팅에서 다룬 순서로 늘어놓는다 (오래된 일이 위, 실행 중인 새 차례가 아래).
-        items: list[tuple[float, int, object]] = []
-        for order, item in enumerate(view.bundles):
-            own = [tv.turn.asked_at for tv in item.turns if tv.turn.job_id == job_id]
-            items.append((max(own, default=item.last_at), -order, item))
-        loose_limit = self._loose_limits.get(job_id, _LOOSE_MAX)
-        for order, loose in enumerate(view.loose[:loose_limit]):
-            items.append((loose.turn.asked_at, -order, loose))
-        items.sort(key=lambda x: (x[0], x[1]))
-        if view.more:  # 더 오래된 묶음은 목록 위에 있다
-            options.append(("bundle-more", Text(
-                f"… 오래된 묶음 {min(view.more, _BUNDLE_MAX)}개 더 보기 (남은 {view.more}개)", style="dim",
-            ), True))
-        if len(view.loose) > loose_limit:
-            left = len(view.loose) - loose_limit
-            options.append(("loose-more", Text(
-                f"◌ 이전 미분류 차례 {min(left, _LOOSE_MAX)}개 더 보기 (남은 {left}개)", style="dim",
-            ), True))
-        number = view.more  # 번호는 이 채팅에서 다룬 순서: 가려진 오래된 묶음 다음부터 센다
-        for _, _, item in items:
-            if isinstance(item, topics.BundleView):
-                number += 1
-                options += self._bundle_rows(item, job_id, width, number)
-            else:
-                options += self._loose_rows(item, job_id, width)  # type: ignore[arg-type]
+        for item in view.phases:
+            options.append((f"b:{item.phase.id}", self._phase_row(item, width), True))
+        if view.more:
+            options.append(("bundle-more", Text(f"… 묶음 {view.more}개 더 (Enter)", style="dim"), True))
+        if view.loose:
+            options.append(self._loose_row(view.loose, job_id, width))
         for queued in view.queued:
-            options.append((None, Text(f"  ⏳ 대기: {turns.clip(queued, max(10, width // 2 - 8))}", style="italic yellow"),
+            options.append((None, Text(f"⏳ 대기: {turns.clip(queued, max(10, width - 10))}", style="italic yellow"),
                             False))
-        if not items:
+        if not view.phases and not view.loose and not view.queued:
             options.append((None, Text("이 채팅의 차례를 읽지 못했습니다 — 그사이 지워졌을 수 있습니다", style="dim"), False))
         options += self._group_rows(job_id)
         return options  # 메뉴 줄은 두지 않는다: 메뉴는 Ctrl+B 로 연다 (패널 아래 테두리에 안내가 있다)
 
-    def _bundle_rows(self, item: topics.BundleView, job_id: int, width: int, number: int) -> list:
-        """묶음 하나. 기본은 `1. 이름` 한 줄뿐이다 (부연 설명 없음). → 로 펼친 묶음만 요약과 차례를 아래에 보인다."""
-        bundle = item.bundle
-        key = f"b:{bundle.id}"
-        opened = self._bundle_open.get(bundle.id, False)
-        title = Text()
-        if not opened:
-            title.append(f"{number}. {bundle.name}", style="bold")
-            title.truncate(max(8, width), overflow="ellipsis")
-            return [(key, title, True)]
-        chats = " ".join(f"#{i}" for i in item.job_ids[:4]) + (f" 외 {len(item.job_ids) - 4}" if len(item.job_ids) > 4 else "")
-        title.append(f"▼ {number}. {bundle.name}", style="bold")
-        title.append(f"  · 차례 {item.turn_count} · 채팅 {chats}", style="dim")
-        title.truncate(max(8, width), overflow="ellipsis")
-        if bundle.summary:
-            for line in _fit([f"요약: {bundle.summary}"], width - 2, _SUMMARY_LINES):
-                title.append(f"\n  {line}", style="dim")
-        rows: list = [(key, title, True)]
-        for tv in item.turns:
-            turn_key = f"t:{tv.turn.job_id}:{tv.turn.turn_id}"
-            self._panel_parent[turn_key] = key
-            mine = tv.turn.job_id == job_id
-            tail = "" if mine else (self._where_tail(tv.job) or "(다른 채팅)")
-            rows.append((None, Text(""), False))
-            rows.append((turn_key, _turn_text(tv, width=width, mine=mine, tail=tail,
-                                              opened=(tv.turn.job_id, tv.turn.turn_id) in self._turn_open), True))
-        if item.hidden:
-            more = f"more:{bundle.id}"
-            self._panel_parent[more] = key
-            rows.append((more, Text(f"{_ASK_INDENT}… 이전 차례 {item.hidden}개 — Enter 로 전체 보기", style="dim"), True))
-        rows.append((None, Text(""), False))
-        return rows
+    @staticmethod
+    def _phase_row(item: topics.PhaseView, width: int) -> Text:
+        """묶음 한 줄: '1. 이름 · 차례 N'. 너비를 넘으면 이름을 줄인다 (전체 이름은 전체 보기 제목에 있다)."""
+        row = Text()
+        row.append(f"{item.phase.position}. {printable(item.phase.name)}", style="bold")
+        row.append(f" · 차례 {item.turn_count}", style="dim")
+        row.truncate(max(8, width), overflow="ellipsis")
+        return row
 
-    def _loose_rows(self, tv: topics.TurnView, job_id: int, width: int) -> list:
-        """아직 안 묶인 차례 하나 = 임시 묶음 (◌). 실행 중이면 분류 중, 묶기에 실패했으면 묶지 못함.
-
-        기본은 `◌ 상태 · "질문 첫 줄"` 한 줄이고, Enter·→ 로 펼친 차례만 질문과 AI 가 한 일을 아래에 보인다.
-        """
-        turn = tv.turn
-        hint = ""
-        if turn.active:
-            state = "분류 중"
-        elif (self.cfg.job_dir(turn.job_id) / "topic.log").is_file():
-            state, hint = "묶지 못함", "Ctrl+B → 안 묶인 차례 묶기"
+    def _loose_row(self, loose: tuple[topics.TurnView, ...], job_id: int, width: int) -> tuple[str, Text, bool]:
+        """분류된 접두 구간 뒤의 미분류 차례를 한 줄로. Enter 를 누르면 묶음 메뉴(미분류 정리)가 열린다."""
+        if any(tv.turn.active for tv in loose):
+            state, style = "분류 중", "bold yellow"
+        elif (self.cfg.job_dir(job_id) / "topic.log").is_file():
+            state, style = "묶지 못함", "bold red"
         else:
-            state = "묶기 전"
-        title = Text()
-        title.append(f"◌ {state} · ", style="bold")
-        title.append(f"\"{turns.clip(turn.question.splitlines()[0] if turn.question else '', 30)}\"", style="bold")
-        title.truncate(max(8, width), overflow="ellipsis")
-        if hint:
-            title.append(f"\n{_ASK_INDENT}{hint}", style="dim")
-        if (turn.job_id, turn.turn_id) in self._turn_open:
-            title.append("\n")
-            title.append_text(_turn_text(tv, width=width, mine=turn.job_id == job_id, opened=True))
-        return [(f"u:{turn.job_id}:{turn.turn_id}", title, True)]
+            state, style = "묶기 전", "bold"
+        row = Text()
+        row.append(f"◌ {state}", style=style)
+        row.append(f" · 차례 {len(loose)}", style="dim")
+        row.truncate(max(8, width), overflow="ellipsis")
+        return "loose", row, True
 
     def _group_rows(self, job_id: int) -> list[tuple[str | None, Text, bool]]:
         """그룹·파생 구역. 기본은 한 줄 요약으로 접혀 있고 → 로 펼치면 그룹 구성·부모·자식 작업 줄이 나온다."""
@@ -2408,128 +2802,79 @@ class ColidayApp(App[None]):
     @on(OptionList.OptionSelected, "#bundle")
     @_while_open
     def _on_bundle_chosen(self, event: OptionList.OptionSelected) -> None:
-        """Enter·클릭: 제목 줄·이전 차례 줄 → 전체 보기, 다른 채팅의 차례 → 그 채팅으로, 이 채팅의 차례 → 펼치기/접기."""
+        """Enter·클릭: 묶음 줄은 전체 보기, 미분류 줄은 묶음 메뉴, 작업 줄은 그 작업으로."""
         key = event.option_id or ""
         kind, _, rest = key.partition(":")
-        if key == "loose-more":
-            job_id = self.selected_id
-            if job_id is not None:
-                current = self._loose_limits.get(job_id, _LOOSE_MAX)
-                prefer = None
-                if self._bundle_list is not None and current < len(self._bundle_list.loose):
-                    turn = self._bundle_list.loose[current].turn
-                    prefer = f"u:{turn.job_id}:{turn.turn_id}"
-                self._loose_limits[job_id] = current + _LOOSE_MAX
-                self._show_panel(prefer)
+        if key == "loose":
+            self.action_bundle_menu()
         elif key == "bundle-more":
             job_id = self.selected_id
             if job_id is not None:
                 self._bundle_limits[job_id] = self._bundle_limits.get(job_id, _BUNDLE_MAX) + _BUNDLE_MAX
                 self._show_panel("bundle-more")
-        elif kind in ("b", "more") and rest.isdigit():
+        elif kind == "b" and rest.isdigit():
             self._open_bundle_view(int(rest))
-        elif kind in ("t", "u"):
-            job_id, _, turn_id = rest.partition(":")
-            if int(job_id) != self.selected_id:
-                self._jump_to(int(job_id), prefer=key)
-            else:
-                self._toggle_turn((int(job_id), int(turn_id)), key)
         elif key == "gd":
             self._gd_open = not self._gd_open
             self._show_panel("gd")
         elif rest.isdigit():
             self._jump_to(int(rest))
 
-    def _toggle_turn(self, turn: tuple[int, int], key: str, opened: bool | None = None) -> None:
-        opened = turn not in self._turn_open if opened is None else opened
-        if opened:
-            self._turn_open.add(turn)
-        else:
-            self._turn_open.discard(turn)
-        self._show_panel(key)
-
     def action_bundle_fold(self, opened: bool) -> None:
-        """묶음 패널의 →/←: 하이라이트한 묶음·차례·그룹 구역을 펼치거나 접는다. 펼치지 않은 차례에서 ← 는 그 묶음을 접는다."""
+        """묶음 패널의 →/←: 그룹·파생 구역을 펼치거나 접는다 (묶음은 펼치지 않는다: Enter 로 전체 보기)."""
         key = self._panel_key()
-        kind, _, rest = key.partition(":")
-        if kind == "b":
-            self._bundle_open[int(rest)] = opened
-            self._show_panel(key)
-        elif kind in ("t", "u"):
-            job_id, _, turn_id = rest.partition(":")
-            turn = (int(job_id), int(turn_id))
-            parent = self._panel_parent.get(key)
-            if not opened and turn not in self._turn_open and parent is not None:
-                self._bundle_open[int(parent[2:])] = False
-                self._show_panel(parent)
-            else:
-                self._toggle_turn(turn, key, opened)
-        elif kind == "more" and not opened:
-            self._bundle_open[int(rest)] = False
-            self._show_panel(f"b:{rest}")
-        elif key == "gd" or (kind in ("m", "p", "c") and not opened):
+        kind = key.partition(":")[0]
+        if key == "gd" or (kind in ("m", "p", "c") and not opened):
             self._gd_open = opened
             self._show_panel("gd")
 
-    def _snapshot_bundle_views(self, bundle_id: int) -> list[topics.TurnView]:
-        """모달을 여는 시점의 묶음 멤버십과 차례 내용을 최근 순으로 한 번만 읽는다."""
-        links = self.store.bundle_turns(bundle_id, sys.maxsize)
-        known = self._turn_cache.get(self.store, {x.job_id for x in links})
-        views = []
-        for link in links:
-            job, found, _ = known.get(link.job_id, (None, [], []))
-            turn = next((t for t in found if t.turn_id == link.turn_id), None)
-            if job is not None and turn is not None:
-                views.append(topics.TurnView(turn, job, link))
-        return views
-
-    def _open_bundle_view(self, bundle_id: int, focus: tuple[int, int] | None = None) -> None:
-        bundle = self.store.bundle(bundle_id)
-        if bundle is None:
+    def _open_bundle_view(self, bundle_id: int, focus: int | None = None) -> None:
+        """묶음 전체 보기 창을 연다. focus 는 처음 고를 차례(turn_id). 그 묶음이 없어졌으면 알리기만 한다."""
+        job_id = self.selected_id
+        if job_id is None:
+            return
+        try:
+            detail = topics.phase_detail(self.store, job_id, bundle_id)
+        except (KeyError, PhaseError):
             self.notify("그 묶음은 그사이 없어졌습니다.", severity="warning")
+            self._bundle_snapshot = None
             self.refresh_jobs()
             return
-        snapshot = self._snapshot_bundle_views(bundle_id)
-        count = len(snapshot)
-        job_ids = tuple(dict.fromkeys(view.turn.job_id for view in snapshot))
-        key = self._panel_key()
-        if focus is None and key.startswith("t:"):
-            job_id, _, turn_id = key[2:].partition(":")
-            focus = (int(job_id), int(turn_id))
+        view = self._bundle_list if self._bundle_job == job_id else None
+        has_next = bool(view and detail.phase.position < len(view.phases) + view.more)
 
-        def report(view: topics.TurnView) -> Widget | None:
-            if view.turn.active or not view.turn.report:
+        def report(turn: topics.TurnView) -> Widget | None:
+            if turn.turn.active or not turn.turn.report:
                 return None
-            widget = self._report(view.job, view.turn.report)
+            widget = self._report(turn.job, turn.turn.report)
             widget.add_class("ai-report")
             return widget
 
-        def load(before: TurnLink | None) -> tuple[list[topics.TurnView], list[TurnLink]]:
-            start = 0
-            if before is not None:
-                start = next((i + 1 for i, view in enumerate(snapshot) if view.link == before), len(snapshot))
-            page = snapshot[start:start + _BUNDLE_PAGE]
-            return list(page), [view.link for view in page if view.link is not None]
+        self.push_screen(BundleScreen(detail, report, focus, has_next=has_next, on_turn_menu=self._turn_menu_chosen))
 
-        def chosen(answer: topics.TurnView | None) -> None:
-            if answer is None or answer.link is None:
-                return
-            job_id, turn_id = answer.turn.job_id, answer.turn.turn_id
-            key = f"t:{job_id}:{turn_id}"
-            self._panel_reveal = _BundleReveal(
-                answer, bundle, count, job_ids,
-                max((view.turn.asked_at for view in snapshot), default=answer.turn.asked_at),
-            )
-            self._bundle_open[bundle.id] = True
-            if job_id == self.selected_id:
-                self._show_panel(key)
-            else:
-                self._jump_to(job_id, prefer=key)
+    def _turn_menu_chosen(self, choice: str, target: _BundleTarget) -> None:
+        """전체 보기의 차례 메뉴. 고치면 전체 보기를 닫고 그 차례가 든 묶음의 전체 보기를 새로 연다."""
+        def reopen() -> None:
+            screen = self.screen
+            if isinstance(screen, BundleScreen):
+                screen.dismiss(None)
+            if target.turn is not None:
+                self.call_later(self._open_view_at, target.job_id, target.turn.turn.index, target.turn.turn.turn_id)
 
-        self.push_screen(
-            BundleScreen(bundle, count, job_ids, load, report, focus),
-            chosen,
-        )
+        self._bundle_menu_chosen(choice, target, done=reopen)
+
+    def _open_view_at(self, job_id: int | None, index: int, turn_id: int) -> None:
+        """편집한 뒤: index 번째 차례가 든 묶음의 전체 보기를 그 차례에 맞춰 연다 (선택이 바뀌었으면 열지 않는다)."""
+        if job_id is None or self.selected_id != job_id:
+            return
+        try:
+            view = topics.panel_phases(self.store, job_id, per_phase=0, max_phases=10**6, cache=self._turn_cache)
+        except (KeyError, PhaseError):
+            return
+        phase = next((item.phase for item in view.phases if item.phase.start_index <= index <= item.phase.end_index), None)
+        if phase is not None:
+            self._panel_prefer = f"b:{phase.id}"
+            self._open_bundle_view(phase.id, turn_id)
 
     def _jump_to(self, job_id: int, prefer: str | None = None) -> None:
         """묶음 패널에서 고른 작업으로 간다. 포커스는 패널에 둔다 (묶인 작업을 차례로 훑어볼 수 있게).
@@ -2642,8 +2987,7 @@ class ColidayApp(App[None]):
         empty = {g.id: g for g in self._groups if g.id not in used}
         for g in empty.values():
             items.append((f"delete_empty:{g.id}", f"빈 그룹 삭제 → {g.name}", True))
-        # 묶음은 프로젝트가 아니라 레포 기준이라 기타를 보는 중에도 된다. 대상은 패널에서 하이라이트한 차례·묶음
-        # (없으면 선택한 채팅의 마지막 끝난 차례·가장 최근에 다룬 묶음). Space 선택은 무시한다.
+        # 시간순 묶음 메뉴 대상은 선택한 채팅의 패널에서 하이라이트한 묶음 줄이다. Space 선택은 무시한다.
         target = self._bundle_target(self.selected_id)
         items += self._bundle_menu_items(target)
         # 대상은 메뉴를 연 지금 정한다: 메뉴가 열려 있는 동안 다른 화면에서 지워 1초 새로고침이 커서를 옮겨도
@@ -2692,7 +3036,7 @@ class ColidayApp(App[None]):
         """
         if not choice:
             return
-        if choice in ("turn_move", "chat_move", "bundle_rename", "bundle_view", "bundle_sort"):
+        if choice in ("phase_merge", "bundle_rename", "bundle_view", "bundle_sort"):
             if target is not None:
                 self._bundle_menu_chosen(choice, target)
             return
@@ -2745,143 +3089,101 @@ class ColidayApp(App[None]):
             return
         self.refresh_jobs()
 
-    # ── 묶음 (모델이 차례를 일 단위로 묶은 것): 메뉴에서만 고친다 ────────────────────────
+    # ── 묶음 (한 채팅 안의 연속 단계): 메뉴에서 이름과 경계를 고친다 ────────────────────
     def _bundle_target(self, job_id: int | None) -> _BundleTarget:
-        """메뉴의 묶음 항목 대상: 패널에서 하이라이트한 차례·묶음, 없으면 선택한 채팅의 마지막 끝난 차례와 가장 최근에 다룬 묶음."""
+        """메뉴를 여는 순간 하이라이트한 묶음 줄의 phase 와 revision 을 고정한다. 묶음 줄이 아니면 묶음 항목은 쓸 수 없다."""
         view = self._bundle_list if self._bundle_job == job_id else None
         if job_id is None or view is None:
             return _BundleTarget(job_id)
-        key = self._panel_key()
-        kind, _, rest = key.partition(":")
-        shown = {
-            (tv.turn.job_id, tv.turn.turn_id): tv for item in view.bundles for tv in item.turns
-        } | {(tv.turn.job_id, tv.turn.turn_id): tv for tv in view.loose}
-        bundles = {item.bundle.id: item for item in view.bundles}
-        mine = self._turn_cache.get(self.store, [job_id]).get(job_id)
-        my_turns = mine[1] if mine is not None else []
-        turn: topics.TurnView | None = None
-        bundle: topics.BundleView | None = None
-        if kind in ("t", "u"):
-            a, _, b = rest.partition(":")
-            turn = shown.get((int(a), int(b)))
-        if turn is None:
-            last = next((t for t in reversed(my_turns) if not t.active), None)
-            if last is not None:
-                turn = shown.get((job_id, last.turn_id))
-        if kind in ("b", "more") and rest.isdigit():
-            bundle = bundles.get(int(rest))
-        elif turn is not None and turn.link is not None:
-            bundle = bundles.get(turn.link.bundle_id)
-        if bundle is None and view.bundles:
-            bundle = view.bundles[0]
-        chat = tuple(t.turn_id for t in my_turns if not t.active)
-        return _BundleTarget(job_id, turn, bundle, chat, tuple(topics.pending(self.store)))
+        kind, _, rest = self._panel_key().partition(":")
+        phase = None
+        if kind == "b" and rest.isdigit():
+            phase = next((item.phase for item in view.phases if item.phase.id == int(rest)), None)
+        waiting = topics.pending(self.store, job_id=job_id)
+        pending = next((item for item in waiting if item.job_id == job_id), None)
+        return _BundleTarget(job_id, phase, None, view.revision, pending)
 
     def _bundle_menu_items(self, target: _BundleTarget) -> list[tuple[str, str, bool]]:
+        """패널 묶음 메뉴의 묶음 단위 항목. 차례 단위 경계 편집은 전체 보기의 차례 메뉴에 있다."""
         items: list[tuple[str, str, bool]] = []
-        if target.turn is not None:
-            turn = target.turn.turn
-            ask = turns.clip(turn.question, 24)
-            items.append(("turn_move", f"차례 옮기기 → 다른 묶음·새 묶음… (#{turn.job_id} {turn.index}번째: '{ask}')", True))
+        phase = target.phase
+        if phase is not None:
+            items.append(("bundle_rename", f"묶음 이름 바꾸기 ({phase.name})", True))
+            items.append(("bundle_view", f"묶음 전체 보기 ({phase.name}) — 차례 경계 옮기기·나누기", True))
+            items.append(("phase_merge", "앞 묶음과 합치기 (앞 묶음 이름 유지)" + ("" if phase.position > 1 else " (첫 묶음입니다)"),
+                          phase.position > 1))
         else:
-            items.append(("turn_move", "차례 옮기기 (옮길 끝난 차례가 없습니다)", False))
-        if target.chat:
-            items.append(("chat_move", f"이 채팅의 차례 모두 옮기기 → … (#{target.job_id} · 차례 {len(target.chat)})", True))
-        if target.bundle is not None:
-            name = target.bundle.bundle.name
-            items.append(("bundle_rename", f"묶음 이름 바꾸기 ({name})", True))
-            items.append(("bundle_view", f"묶음 전체 보기 ({name})", True))
-        if target.waiting:
-            chats, count, calls = len(target.waiting), sum(p.turns for p in target.waiting), sum(p.calls for p in target.waiting)
-            items.append(("bundle_sort", f"안 묶인 차례 자동으로 묶기 (채팅 {chats} · 차례 {count} · 호출 약 {calls}번)", True))
+            items.append(("phase_merge", "앞 묶음과 합치기 (묶음 줄을 고르고 메뉴를 여세요)", False))
+        if target.pending is not None:
+            items.append(("bundle_sort", f"이 채팅의 미분류 차례 정리 (차례 {target.pending.turns} · 기본 호출 {target.pending.calls}회)", True))
         else:
-            items.append(("bundle_sort", "안 묶인 차례 없음", False))
+            items.append(("bundle_sort", "이 채팅의 미분류 차례 없음", False))
         return items
 
-    def _bundle_menu_chosen(self, choice: str, target: _BundleTarget) -> None:
-        if choice == "turn_move" and target.turn is not None:
-            turn = target.turn.turn
-            self._ask_move(turn.job_id, [turn.turn_id], f"#{turn.job_id} {turn.index}번째 차례",
-                           target.turn.link.bundle_id if target.turn.link else None)
-        elif choice == "chat_move" and target.job_id is not None and target.chat:
-            self._ask_move(target.job_id, list(target.chat), f"#{target.job_id} 의 차례 {len(target.chat)}개", None)
-        elif choice == "bundle_rename" and target.bundle is not None:
-            bundle = target.bundle.bundle
-            if self._bundle_left(bundle):
-                self.push_screen(TopicScreen("묶음 이름 바꾸기", bundle.name), lambda answer: self._rename_bundle(bundle, answer))
-        elif choice == "bundle_view" and target.bundle is not None:
-            self._open_bundle_view(target.bundle.bundle.id)
-        elif choice == "bundle_sort" and target.waiting:
-            chats, count = len(target.waiting), sum(p.turns for p in target.waiting)
-            calls = sum(p.calls for p in target.waiting)
+    def _bundle_menu_chosen(self, choice: str, target: _BundleTarget, done: Callable[[], None] | None = None) -> None:
+        """묶음·차례 메뉴 항목을 메뉴를 연 때의 대상에 적용한다. done 은 고친 뒤 부른다 (전체 보기 다시 열기)."""
+        if target.job_id is None:
+            return
+        after = done or (lambda: None)
+        if choice in ("phase_previous", "phase_next") and target.turn is not None:
+            direction = "previous" if choice == "phase_previous" else "next"
+            if self._edit_phase(target, lambda: self.store.shift_phase_boundary(
+                target.job_id, target.turn.turn.turn_id, direction, expected_revision=target.revision,
+            ), f"{target.turn.turn.index}번째 차례를 " + ("앞" if direction == "previous" else "뒤") + " 묶음으로 옮겼습니다."):
+                after()
+        elif choice == "phase_split" and target.phase is not None and target.turn is not None:
+            def split(name: str | None) -> None:
+                if name and self._edit_phase(
+                    target, lambda: self.store.split_phase(target.job_id, target.phase.id, target.turn.turn.turn_id, name,
+                                                           expected_revision=target.revision),
+                    f"{target.turn.turn.index}번째 차례부터 묶음 '{name}' (으)로 나눴습니다.",
+                ):
+                    after()
+
+            self.push_screen(NameScreen("새 묶음 이름"), split)
+        elif choice == "phase_merge" and target.phase is not None:
+            if self._edit_phase(target, lambda: self.store.merge_previous_phase(
+                target.job_id, target.phase.id, expected_revision=target.revision,
+            ), "앞 묶음과 합쳤습니다."):
+                after()
+        elif choice == "bundle_rename" and target.phase is not None:
+            self.push_screen(NameScreen("묶음 이름 바꾸기", target.phase.name),
+                             lambda name: self._rename_phase(target, name))
+        elif choice == "bundle_view" and target.phase is not None:
+            self._open_bundle_view(target.phase.id)
+        elif choice == "bundle_sort" and target.pending is not None:
+            count, calls = target.pending.turns, target.pending.calls
 
             def confirmed(ok: bool | None) -> None:
                 if ok:
-                    topics.spawn_pending(self.cfg)
-                    self.notify(f"안 묶인 차례 {count}개를 백그라운드에서 묶는 중입니다. 끝나면 묶음 패널에 나타납니다.")
+                    topics.spawn_pending(self.cfg, job_id=target.job_id, max_calls=60)
+                    self.notify(f"이 채팅의 미분류 차례 {count}개를 백그라운드에서 정리 중입니다.")
 
             self.push_screen(ConfirmScreen(
-                f"안 묶인 끝난 차례 {count}개(채팅 {chats}개)를 팀장 모델로 묶을까요?\n"
+                f"채팅 #{target.job_id}의 미분류 차례 {count}개를 팀장 모델로 정리할까요?\n"
                 f"모델 호출 약 {calls}번 (한 번에 최대 60번, 남은 것은 다음에). 요청과 보고가 모델로 전달됩니다."
             ), confirmed)
 
-    def _ask_move(self, job_id: int, turn_ids: list[int], what: str, current: int | None) -> None:
-        if not self._targets_left([job_id]):
+    def _edit_phase(self, target: _BundleTarget, edit: Callable[[], int], message: str) -> bool:
+        """편집 하나를 실행한다. 그사이 바뀌었거나(PhaseConflict) 고칠 수 없거나(PhaseError) 채팅이 지워졌으면 알리기만 한다."""
+        try:
+            edit()
+        except (KeyError, PhaseError) as exc:
+            self.notify(f"묶음을 바꾸지 못했습니다: {exc}", severity="warning", timeout=8, markup=False)
+            self._bundle_snapshot = None
             self.refresh_jobs()
-            return
-        job = self.store.get_job(job_id)
-        counts = self.store.bundle_counts(job.repo)
-        options = [(f"{b.name} (차례 {counts.get(b.id, (0, 0))[0]})", b.id) for b in self.store.bundles(job.repo)]
-        self.push_screen(
-            TopicScreen(f"{what} 을(를) 넣을 묶음 (같은 레포 안에서)", options=options, current=current),
-            lambda answer: self._move_turns(job_id, turn_ids, what, answer),
-        )
-
-    def _bundle_left(self, bundle: Bundle) -> bool:
-        if self.store.bundle(bundle.id) is not None:
-            return True
-        self.notify(f"묶음 '{bundle.name}' 이(가) 그사이 없어져 아무것도 바꾸지 않았습니다.", severity="warning",
-                    timeout=6, markup=False)
+            return False
+        self.notify(message, markup=False)
+        self._bundle_snapshot = None
         self.refresh_jobs()
-        return False
+        return True
 
-    def _move_turns(self, job_id: int, turn_ids: list[int], what: str, answer: tuple[int, str] | None) -> None:
-        if answer is None:
+    def _rename_phase(self, target: _BundleTarget, name: str | None) -> None:
+        if not name or target.phase is None or name == target.phase.name:
             return
-        chosen, name = answer
-        moved = self.store.move_turns(job_id, turn_ids, chosen or None, name)
-        if moved is None:
-            self.notify("옮기지 못했습니다: 채팅·차례나 묶음이 그사이 없어졌습니다.", severity="error", timeout=8)
-        else:
-            target = self.store.bundle(moved)
-            self.notify(f"{what} 을(를) 묶음 '{target.name if target else name}' (으)로 옮겼습니다.", markup=False)
-            # 옮긴 곳을 펼쳐 옮긴 차례를 계속 가리킨다 (다음 메뉴도 같은 차례를 대상으로 한다)
-            self._bundle_open[moved] = True
-            reveal = self._panel_reveal
-            if reveal is not None and reveal.view.turn.job_id == job_id and reveal.view.turn.turn_id in turn_ids:
-                link = self.store.turn_links([job_id]).get((job_id, reveal.view.turn.turn_id))
-                if target is not None and link is not None:
-                    count = self.store.bundle_counts(target.repo).get(moved, (1, 1))[0]
-                    latest = self.store.bundle_turns(moved, 1)
-                    self._panel_reveal = _BundleReveal(
-                        dataclasses.replace(reveal.view, link=link), target, count,
-                        tuple(self.store.bundle_jobs(moved)), latest[0].asked_at if latest else link.asked_at,
-                    )
-                else:
-                    self._panel_reveal = None
-            if job_id == self.selected_id:
-                self._panel_prefer = f"t:{job_id}:{turn_ids[0]}"
-                self._bundle_snapshot = None
-        self.refresh_jobs()
-
-    def _rename_bundle(self, bundle: Bundle, answer: tuple[int, str] | None) -> None:
-        if not answer or not answer[1] or answer[1] == bundle.name:
-            return
-        if not self._bundle_left(bundle):  # 이름을 쓰는 동안 없어졌을 수 있다
-            return
-        self.store.rename_bundle(bundle.id, answer[1])
-        self.notify(f"묶음 이름을 '{answer[1]}' (으)로 바꿨습니다.", markup=False)
-        self.refresh_jobs()
+        self._edit_phase(target, lambda: self.store.rename_phase(
+            target.job_id, target.phase.id, name, expected_revision=target.revision,
+        ), f"묶음 이름을 '{name}' (으)로 바꿨습니다.")
 
     def _put_in_group(self, targets: list[int], group_id: int | None) -> None:
         try:
@@ -2968,10 +3270,9 @@ class ColidayApp(App[None]):
         self.push_screen(ConfirmScreen(question), lambda ok: remove(ids, False) if ok else None)
 
 
-# ── 차례 그리기 (묶음 패널·전체 보기·타임라인 공용) ───────────────────────────
-# 내 질문: 줄마다 왼쪽 ▌ 막대 + "나" 머리, 2칸 들여쓰기. AI 가 한 일: 6칸 들여쓰기 + "◆ AI" 머리 + 상태 기호·낱말.
-# 색 없이도 기호·들여쓰기로 구분되게 하고 색은 보조로만 쓴다. 글은 모두 Text 로 만든다 (요청의 대괄호가 markup 이 되지 않게).
-_ASK_INDENT, _DID_INDENT = "  ", "      "
+# ── 차례 그리기 (전체 보기·타임라인 공용) ───────────────────────────────────
+# 내 질문: "나" 머리 + 왼쪽 굵은 막대. AI 가 한 일: "◆ AI" 머리 + 상태 기호·낱말.
+# 색 없이도 기호로 구분되게 하고 색은 보조로만 쓴다. 글은 모두 Text 로 만든다 (요청의 대괄호가 markup 이 되지 않게).
 
 
 def _when(ts: float) -> str:
@@ -2986,39 +3287,6 @@ def _took(seconds: float | None) -> str:
         return f"{total}초"
     minutes = total // 60
     return f"{minutes}분" if minutes < 60 else f"{minutes // 60}시간 {minutes % 60}분"
-
-
-def _wrap(line: str, width: int) -> list[str]:
-    """한 줄을 칸 너비(한글은 2칸)로 나눈다. 띄어쓰기가 있으면 그 자리에서 나눈다."""
-    width = max(8, width)
-    out: list[str] = []
-    current, used = "", 0
-    for ch in line.replace("\t", "    "):
-        w = cell_len(ch)
-        if used + w > width and current:
-            cut = current.rfind(" ")
-            if cut > len(current) // 2:
-                out.append(current[:cut])
-                current = current[cut + 1:]
-            else:
-                out.append(current)
-                current = ""
-            used = cell_len(current)
-        current += ch
-        used += w
-    out.append(current)
-    return out
-
-
-def _fit(lines: list[str], width: int, limit: int | None) -> list[str]:
-    """여러 줄을 너비에 맞춰 나누고 limit 줄에서 자른다 (자르면 마지막 줄 끝에 …)."""
-    wrapped = [part for line in lines for part in _wrap(line, width)] or [""]
-    if limit is None or len(wrapped) <= limit:
-        return wrapped
-    last = wrapped[limit - 1]
-    while last and cell_len(last) + 1 > max(8, width):
-        last = last[:-1]
-    return [*wrapped[:limit - 1], last + "…"]
 
 
 def _plain_report(text: str | None) -> list[str]:
@@ -3043,9 +3311,9 @@ def _did_short(view: topics.TurnView) -> str:
         return "일하는 중" + (f" — {view.job.phase}" if view.job.phase else "")
     if turn.state == "queued":
         return "시작을 기다리는 중"
-    if view.link is not None and view.link.line:
-        return view.link.line
-    report = _plain_report(turn.report)
+    if view.note is not None and view.note.line:
+        return printable(view.note.line)
+    report = _plain_report(printable(turn.report))
     if report:
         return " ".join(report)
     return "보고가 남지 않은 옛 차례" if turn.state == "no_report" else "보고가 없습니다"
@@ -3079,48 +3347,13 @@ def _did_head(view: topics.TurnView) -> Text:
     return head
 
 
-def _turn_text(view: topics.TurnView, *, width: int, mine: bool, tail: str = "", opened: bool = False) -> Text:
-    """패널의 차례 한 칸. 접힌 차례는 질문 _ASK_LINES 줄·한 일 _DID_LINES 줄, 펼친 차례는 질문 전문(_OPEN_ASK_CHARS)과 보고 앞부분.
-
-    줄마다 너비에 맞춰 직접 나눈다: 터미널이 감싸면 이어진 줄에 ▌ 막대와 들여쓰기가 없어진다.
-    """
-    turn = view.turn
-    head = Text(_ASK_INDENT)
-    head.append("▌", style=f"bold {_ASK_STYLE}")
-    head.append_text(_ask_head(turn, bold_chat=mine, tail=tail))
-    head.truncate(max(8, width), overflow="ellipsis")
-    rows = [head]
-    question = turn.question[:_OPEN_ASK_CHARS] + ("…" if len(turn.question) > _OPEN_ASK_CHARS else "") if opened else turn.question
-    for line in _fit(question.splitlines(), width - len(_ASK_INDENT) - 1, None if opened else _ASK_LINES):
-        row = Text(_ASK_INDENT)
-        row.append("▌", style=_ASK_STYLE)
-        row.append(line)
-        rows.append(row)
-    did = Text(_DID_INDENT)
-    did.append_text(_did_head(view))
-    did.truncate(max(8, width), overflow="ellipsis")
-    rows.append(did)
-    body_width = width - len(_DID_INDENT)
-    if opened and not turn.active:
-        body = [view.link.line] if view.link is not None and view.link.line else []
-        report = _plain_report(turn.report)
-        body += report[:_OPEN_REPORT_LINES]
-        lines = _fit(body or [_did_short(view)], body_width, None)
-        if len(report) > _OPEN_REPORT_LINES or len(turn.question) > _OPEN_ASK_CHARS:
-            lines.append("… 전문은 묶음 제목 줄에서 Enter (전체 보기)")
-    else:
-        lines = _fit([_did_short(view)], body_width, _DID_LINES)
-    rows += [Text(_DID_INDENT + line) for line in lines]
-    return Text("\n").join(rows)
-
-
 def _turn_plain(view: topics.TurnView) -> str:
     """차례 하나를 글자로 (전체 보기 복사). 화면과 같은 머리 기호를 쓴다."""
     turn = view.turn
     lines = [f"▌{_ask_head(turn, bold_chat=True).plain}", *(f"▌{line}" for line in turn.question.splitlines())]
     lines.append(f"    {_did_head(view).plain}")
-    if view.link is not None and view.link.line:
-        lines.append(f"    {view.link.line}")
+    if view.note is not None and view.note.line:
+        lines.append(f"    {view.note.line}")
     lines += [f"    {line}" for line in (turn.report or _did_short(view)).strip().splitlines()]
     return "\n".join(["", *lines])
 
@@ -3179,7 +3412,7 @@ def _ask_block(ts: float, question: str) -> Static:
     """타임라인의 내 질문: 왼쪽 굵은 막대(CSS border-left) + '나 · 시각' 머리 + 요청 전문."""
     text = Text()
     text.append(f"나 · {time.strftime('%m-%d %H:%M:%S', time.localtime(ts))}", style=f"bold {_ASK_STYLE}")
-    text.append("\n" + question.strip())
+    text.append("\n" + printable(question).strip())
     return Static(text, classes="ask")
 
 
@@ -3195,11 +3428,11 @@ def _ai_head(ts: float | None) -> Static:
 def _event_line(ev: EventRow) -> Text:
     ts = time.strftime("%H:%M:%S", time.localtime(ev.ts))
     if ev.kind == QUEUED:
-        return Text(f"{ts} ⏳ 대기 (지금 실행이 끝나면 전달): {ev.message}", style="italic yellow")
+        return Text(f"{ts} ⏳ 대기 (지금 실행이 끝나면 전달): {printable(ev.message)}", style="italic yellow")
     actor_style = "bold magenta" if ev.actor == "팀장" else _ACTOR_COLORS[sum(map(ord, ev.actor)) % len(_ACTOR_COLORS)]
     line = Text(f"{ts} ", style="dim")
     line.append(f"{ev.actor:<10} ", style=actor_style)
-    line.append(ev.message, style=_KIND_STYLE.get(ev.kind, ""))
+    line.append(printable(ev.message), style=_KIND_STYLE.get(ev.kind, ""))
     return line
 
 

@@ -279,20 +279,33 @@ def set_env_access(cfg: Config, store: Store, job_id: int, allow: bool) -> str:
         store.add_event(job.id, USER, "phase", "사람이 .env 읽기를 다시 막았습니다")
         when = "다음에 이어서 시킬 때부터" if job.is_terminal else "지금 실행이 끝난 뒤 다음 실행부터"
         return f"작업 #{job.id}: {when} .env 를 읽지 못하게 막습니다."
-    store.add_event(job.id, USER, "phase", "사람이 이 작업에서 .env 읽기를 허용했습니다")
-    if not job.is_terminal:
-        store.set_allow_env(job.id, True)
-        if store.queue_message(job.id, guard.ALLOWED_NOTE):
-            return (
-                f"작업 #{job.id}: .env 읽기를 허용했습니다. 지금 실행이 .env 때문에 멈추면 허용된 상태로 이어서 진행하고, "
-                "그렇지 않으면 다음에 이어서 시킬 때부터 적용됩니다."
-            )
-        job = store.get_job(job.id)  # 그 사이에 끝났다
-    waiting = guard.NEED_MARKER in (job.result or "")
-    if waiting:
-        continue_job(cfg, store, job.id, guard.ALLOWED_NOTE, allow_env=True)
-        return f"작업 #{job.id}: .env 읽기를 허용하고 이어서 시작했습니다."
-    store.set_allow_env(job.id, True)
+    # 다른 화면·터미널이 동시에 허용해도 처음 바꾼 쪽만 이어서 실행한다 (이벤트·대기 요청이 두 번 쌓이지 않게)
+    if not store.claim_allow_env(job.id):
+        return f"작업 #{job.id} 은(는) 이미 .env 읽기를 허용한 상태입니다."
+    try:
+        if not job.is_terminal:
+            if store.queue_message(job.id, guard.ALLOWED_NOTE):
+                store.add_event(job.id, USER, "phase", "사람이 이 작업에서 .env 읽기를 허용했습니다")
+                return (
+                    f"작업 #{job.id}: .env 읽기를 허용했습니다. 지금 실행이 .env 때문에 멈추면 허용된 상태로 이어서 진행하고, "
+                    "그렇지 않으면 다음에 이어서 시킬 때부터 적용됩니다."
+                )
+            job = store.get_job(job.id)  # 그 사이에 끝났다
+        store.add_event(job.id, USER, "phase", "사람이 이 작업에서 .env 읽기를 허용했습니다")
+        if guard.NEED_MARKER in (job.result or ""):
+            continue_job(cfg, store, job.id, guard.ALLOWED_NOTE, allow_env=True)
+            return f"작업 #{job.id}: .env 읽기를 허용하고 이어서 시작했습니다."
+    except BaseException:
+        # 다시 대기열에 넣기(requeue) 전에 실패했으면 허용하지 않은 상태로 되돌린다 (전과 같다). 이미 다시 넣은 뒤의
+        # 실패(worker 를 띄우지 못함 등)면 되돌리지 않는다: 그 대기 요청은 허용된 상태로 실행되기를 기다린다.
+        try:
+            now = store.get_job(job.id)
+            requeued = not now.is_terminal or now.finished_at != job.finished_at
+        except KeyError:
+            requeued = True  # 지워졌다: 되돌릴 것이 없다
+        if not job.is_terminal or not requeued:  # 실행 중 경로의 실패(대기 요청을 못 넣음)도 되돌린다
+            store.set_allow_env(job.id, False)
+        raise
     return f"작업 #{job.id}: .env 읽기를 허용했습니다. 다음에 이어서 시킬 때부터 적용됩니다."
 
 
@@ -772,19 +785,75 @@ def worktree_path(cfg: Config, job: Job) -> str:
     return str(cfg.worktrees_dir / folder)
 
 
-def cancel(store: Store, job: Job) -> bool:
-    """취소했으면 True, 이미 끝난 작업이면 False."""
+_CANCEL_WAIT_SEC = 3.0  # 취소한 뒤 worker 가 끝나기를 기다리는 시간 (넘으면 취소 뒤 묶기를 띄우지 않는다)
+
+
+def cancel(store: Store, job: Job, cfg: Config | None = None) -> bool:
+    """취소했으면 True, 이미 끝난 작업이면 False.
+
+    pid 는 취소를 기록한 뒤 다시 읽는다: 읽어 둔 job 이 queued 였어도 그사이 worker 가 start_job 을 마쳤을 수 있다.
+    start_job 은 queued 일 때만 성공하므로 취소를 기록한 뒤에는 더 시작하지 못하고, 다시 읽은 pid 가 실제 worker 다.
+
+    worker 는 SIGTERM 으로 바로 끝나 종료 훅(묶기)을 건너뛴다. cfg 를 주면 worker 가 끝난 것을 확인한 뒤
+    이 채팅의 묶지 않은 차례를 분리된 백그라운드 프로세스로 묶는다 (worker 가 아직 보고를 쓸 수 있을 때 묶지 않게).
+    어떤 실패도 취소를 막지 않는다.
+    """
     job = reconcile(store, job)
     if job.is_terminal:
         return False
     store.finish_job(job.id, "cancelled", phase="사용자가 취소함")
     store.clear_queued(job.id)  # 취소한 작업에 대기시킨 요청은 전달하지 않는다
-    if job.pid and alive(job.pid):
+    try:
+        pid = store.get_job(job.id).pid or job.pid
+    except KeyError:  # 그사이 지워졌다
+        pid = job.pid
+    if pid and alive(pid):
         try:
-            os.killpg(job.pid, signal.SIGTERM)  # worker 는 자기 세션의 리더라 pgid == pid
+            os.killpg(pid, signal.SIGTERM)  # worker 는 자기 세션의 리더라 pgid == pid
         except ProcessLookupError:
             pass
+    if cfg is not None:
+        if pid and not _wait_gone(pid, _CANCEL_WAIT_SEC):
+            _topic_note(cfg, job.id, f"worker(pid {pid}) 가 {_CANCEL_WAIT_SEC:g}초 안에 끝나지 않아 취소 뒤 묶기를 띄우지 않았습니다 "
+                                     "(묶음 메뉴의 미분류 차례 정리나 coliday topics --job N --sort 로 묶는다)")
+        else:
+            _classify_cancelled(cfg, store, job.id)
     return True
+
+
+def _wait_gone(pid: int, timeout: float) -> bool:
+    """pid 프로세스가 끝났으면 True. 이 프로세스의 자식이면 회수한다 (회수하지 않은 좀비도 살아 있는 것처럼 보이므로)."""
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                return True
+        except ChildProcessError:  # 이 프로세스의 자식이 아니다 (보통: run 이 먼저 끝나 init 이 회수한다)
+            pass
+        if not alive(pid):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.02)
+
+
+def _topic_note(cfg: Config, job_id: int, text: str) -> None:
+    try:
+        cfg.job_dir(job_id).mkdir(parents=True, exist_ok=True)
+        (cfg.job_dir(job_id) / "topic.log").write_text(text + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _classify_cancelled(cfg: Config, store: Store, job_id: int) -> None:
+    """취소한 채팅의 묶지 않은 차례를 백그라운드에서 묶는다. 어떤 실패도 취소를 막지 않고 이유만 topic.log 에 남긴다."""
+    from coliday import topics  # topics 는 실행 시에만 필요하다 (가져오기 순환을 피한다)
+
+    try:
+        if topics.pending(store, job_id=job_id):
+            topics.spawn_pending(cfg, job_id=job_id)
+    except Exception as exc:  # noqa: BLE001 - 묶기는 덤이다
+        _topic_note(cfg, job_id, f"취소 뒤 묶기를 시작하지 못함: {type(exc).__name__}: {exc}")
 
 
 REMOTE_JOBS = '"$HOME"/.coliday/jobs'  # 예전 버전이 서버에 두던 작업 폴더 (에이전트를 서버에서 돌리던 때). 지울 때만 쓴다

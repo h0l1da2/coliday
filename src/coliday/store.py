@@ -6,15 +6,19 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import hashlib
+import json
 import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Collection, Iterable, Iterator, Mapping
+from typing import Collection, Iterable, Iterator, Literal, Mapping
 
 from . import turns
 from .events import LEAD
 from .joblist import JobGroup, JobMeta
+from .safetext import printable
 
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 USER = "사용자"
@@ -123,7 +127,52 @@ _LIVE_BUNDLE_LINK = (
     "EXISTS (SELECT 1 FROM turn_bundles tb JOIN jobs j ON j.id = tb.job_id WHERE tb.bundle_id = b.id)"
 )
 
-_SCHEMA += _TOPICS_TABLES + _BUNDLE_TABLES + _GROUPS_TABLE + ";\n"
+# 채팅 안의 시간순 묶음(단계, topics.py). 묶음 하나 = 한 채팅의 연속된 차례 구간 [start_index, end_index].
+# 옛 레포 단위 묶음 표(bundles·turn_bundles)·채팅 단위 표(topics·job_topics)와 따로 둔다: 옛 버전은 이 표를 모르고,
+# 이 버전은 옛 표를 읽거나 쓰지 않는다 (같은 DB 를 옛 버전과 함께 써도 서로 지우지 않는다).
+# 차례가 어느 묶음인지는 저장하지 않고 구간으로 계산한다. 옛 버전이 jobs 의 줄을 지워도 트리거가 이 표들을 함께 치운다.
+_PHASE_TABLES = """
+CREATE TABLE IF NOT EXISTS chat_phase_state (
+    job_id         INTEGER PRIMARY KEY,
+    revision       INTEGER NOT NULL DEFAULT 0,
+    schema_version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS chat_phases (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id          INTEGER NOT NULL,
+    position        INTEGER NOT NULL CHECK (position > 0),
+    start_index     INTEGER NOT NULL CHECK (start_index > 0),
+    end_index       INTEGER NOT NULL CHECK (end_index >= start_index),
+    name            TEXT    NOT NULL,
+    summary         TEXT    NOT NULL,
+    manual_name     INTEGER NOT NULL DEFAULT 0 CHECK (manual_name IN (0, 1)),
+    boundary_source TEXT    NOT NULL CHECK (boundary_source IN ('model', 'manual')),
+    created_at      REAL    NOT NULL,
+    updated_at      REAL    NOT NULL,
+    UNIQUE (job_id, position),
+    UNIQUE (job_id, start_index)
+);
+CREATE TABLE IF NOT EXISTS phase_turn_notes (
+    job_id     INTEGER NOT NULL,
+    turn_id    INTEGER NOT NULL,
+    turn_index INTEGER NOT NULL CHECK (turn_index > 0),
+    line       TEXT    NOT NULL,
+    PRIMARY KEY (job_id, turn_id),
+    UNIQUE (job_id, turn_index)
+);
+CREATE TRIGGER IF NOT EXISTS trg_jobs_delete_phases AFTER DELETE ON jobs BEGIN
+    DELETE FROM chat_phases WHERE job_id = OLD.id;
+    DELETE FROM phase_turn_notes WHERE job_id = OLD.id;
+    DELETE FROM chat_phase_state WHERE job_id = OLD.id;
+END;
+"""
+
+_SCHEMA += _TOPICS_TABLES + _BUNDLE_TABLES + _GROUPS_TABLE + ";\n" + _PHASE_TABLES
+
+PHASE_NAME_CHARS = 20  # 묶음 이름 상한 (모델에게는 8~15자로 요청한다)
+PHASE_SUMMARY_CHARS = 200  # 묶음 한 줄 요약 상한
+PHASE_LINE_CHARS = 120  # 차례 한 문장 상한
+_SOURCE_TOKEN_VERSION = "v1"
 
 # 실행 중에 보낸 요청(QUEUED)은 전달될 때 FOLLOW_UP 으로 바뀐다. 둘 다 사용자가 이어서 시킨 것이다.
 _SELECT_JOBS = (
@@ -216,6 +265,70 @@ class TurnAnswer:
 TURN_SOURCES = ("model", "legacy", "manual")
 
 
+# ── 채팅 안의 시간순 묶음 (chat_phases) ────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Phase:
+    """한 채팅의 연속된 차례 구간 하나. position 은 채팅 안 시간순 번호(1..K, 편집하면 다시 매긴다), id 는 바뀌지 않는다."""
+
+    id: int
+    job_id: int
+    position: int
+    start_index: int  # turns.Turn.index (1부터)
+    end_index: int
+    name: str
+    summary: str  # 묶음 전체의 한 줄 요약
+    manual_name: bool  # 사람이 이름을 정했다: 모델이 덮어쓰지 않는다
+    boundary_source: str  # model | manual (사람이 경계를 옮기거나 나누거나 합쳤다)
+
+
+@dataclass(frozen=True)
+class PhaseTurnNote:
+    """분류한 차례 하나의 한 문장 (이번 차례에 AI 가 한 일과 결과)."""
+
+    job_id: int
+    turn_id: int
+    turn_index: int
+    line: str
+
+
+@dataclass(frozen=True)
+class PhaseDecision:
+    """모델이 정한 차례 하나의 분류 (append_phase_decision 에 넘긴다)."""
+
+    turn_id: int
+    action: Literal["continue", "new"]
+    name: str
+    summary: str
+    line: str
+
+
+@dataclass(frozen=True)
+class PhaseSnapshot:
+    """한 읽기 트랜잭션에서 읽은 채팅의 차례와 묶음. notes 는 turn_id 로 찾는다 (읽기 전용으로 쓴다)."""
+
+    job: Job
+    turns: tuple[turns.Turn, ...]
+    queued: tuple[str, ...]
+    phases: tuple[Phase, ...]  # position 순
+    notes: dict[int, PhaseTurnNote]
+    revision: int
+    source_token: str  # 차례 나누기에 영향을 주는 원본(이벤트·작업 상태)의 지문
+
+    @property
+    def classified(self) -> int:
+        """분류한 차례 수 M (1..M 이 분류됐다)."""
+        return self.phases[-1].end_index if self.phases else 0
+
+
+class PhaseError(Exception):
+    """묶음을 바꿀 수 없다 (잘못된 경계·이름·대상, 또는 저장된 구간이 원본 차례와 맞지 않는다). 아무것도 쓰지 않았다."""
+
+
+class PhaseConflict(PhaseError):
+    """읽은 뒤에 다른 곳에서 묶음이나 원본 차례가 바뀌었다 (revision·source_token 불일치). 다시 읽고 고른다."""
+
+
 class Store:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,6 +339,7 @@ class Store:
         self._conn.executescript(_SCHEMA)
         self._add_origin_column()
         self._upgrade_groups()
+        self._drop_orphan_phases()
 
     def _add_origin_column(self) -> None:
         """origin_id 가 생기기 전 개발 중에 만든 job_meta 에 열을 더한다 (배포된 적 없는 형태라 한 번만 시도)."""
@@ -285,6 +399,18 @@ class Store:
             "ON CONFLICT(job_id) DO UPDATE SET allow_env = excluded.allow_env",
             (job_id, int(allow)),
         )
+
+    def claim_allow_env(self, job_id: int) -> bool:
+        """.env 읽기를 허용으로 바꾼다. 이 호출이 바꿨으면 True, 이미 허용돼 있었으면 False (한 문장이라 원자적이다).
+
+        두 화면이 동시에 허용해도 처음 바꾼 쪽만 True 를 받는다: 그쪽만 이어서 실행하게 한다.
+        """
+        cur = self._conn.execute(
+            "INSERT INTO job_options(job_id, allow_env) VALUES (?, 1) "
+            "ON CONFLICT(job_id) DO UPDATE SET allow_env = 1 WHERE job_options.allow_env IS NOT 1",
+            (job_id,),
+        )
+        return cur.rowcount == 1
 
     def allow_env(self, job_id: int) -> bool:
         row = self._conn.execute("SELECT allow_env FROM job_options WHERE job_id = ?", (job_id,)).fetchone()
@@ -492,6 +618,7 @@ class Store:
                 self._drop_empty_topics()
                 self._conn.execute("DELETE FROM turn_bundles WHERE job_id = ?", (job_id,))
                 self._drop_empty_bundles()
+                self._drop_phases(job_id)  # jobs 삭제 트리거도 지우지만 이 버전은 직접 지운다
             self._conn.execute("COMMIT")
         except BaseException:
             self._conn.execute("ROLLBACK")
@@ -510,6 +637,30 @@ class Store:
             (job_id, after_id),
         ).fetchall()
         return [EventRow(**dict(r)) for r in rows]
+
+    def events_between(self, job_id: int, after_id: int, before_id: int) -> list[EventRow]:
+        """after_id < id < before_id 인 이벤트 (타임라인 '이전 차례 더 보기': 이미 올린 뒤쪽은 읽지 않는다)."""
+        rows = self._conn.execute(
+            "SELECT * FROM events WHERE job_id = ? AND id > ? AND id < ? ORDER BY id",
+            (job_id, after_id, before_id),
+        ).fetchall()
+        return [EventRow(**dict(r)) for r in rows]
+
+    def has_event(self, job_id: int, kind: str, contains: str) -> bool:
+        """그 작업에 kind 이벤트 중 글에 contains 가 든 것이 있는가 (전체 이벤트를 읽지 않는 EXISTS 질의)."""
+        row = self._conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE job_id = ? AND kind = ? AND instr(message, ?) > 0)",
+            (job_id, kind, contains),
+        ).fetchone()
+        return bool(row[0])
+
+    def data_version(self) -> int:
+        """다른 연결(worker·다른 터미널)이 커밋하면 바뀌는 값 (PRAGMA data_version). 이 연결의 쓰기로는 바뀌지 않는다."""
+        return int(self._conn.execute("PRAGMA data_version").fetchone()[0])
+
+    def local_changes(self) -> int:
+        """이 연결로 바꾼 줄 수의 누계 (data_version 이 못 잡는 자기 쓰기를 알아챈다)."""
+        return self._conn.total_changes
 
     def turn_events(self, job_id: int) -> list[EventRow]:
         """차례를 나누는 데 필요한 이벤트만 (turns.split 에 넘긴다). 시작·오류는 본문 없이 (수천 줄 채팅도 수십 줄만 읽는다)."""
@@ -937,6 +1088,248 @@ class Store:
                 moved += 1
         return moved
 
+    # ── 채팅 안의 시간순 묶음 (chat_phases. topics.py 가 차례마다 덧붙이고 사람이 이름·경계를 고친다) ──────────
+    # 모든 쓰기는 한 트랜잭션에서 최신 원본 차례와 revision 을 확인하고, 바꾼 뒤의 구간을 check_phases 로 검사한 다음
+    # revision 을 1 올린다. 반환값은 새 revision 이다 (새 묶음 id 가 아니다: 나눈 뒤의 id 는 다시 읽는다).
+    # 없는 작업은 KeyError, 오래된 revision·source_token 은 PhaseConflict, 잘못된 경계·이름은 PhaseError (쓰지 않는다).
+    _PHASE_TABLE_NAMES = ("chat_phases", "phase_turn_notes", "chat_phase_state")
+
+    def _drop_orphan_phases(self) -> None:
+        """작업이 없는 묶음 줄을 치운다 (지울 것이 없으면 쓰기 잠금을 잡지 않는다)."""
+        orphan = " UNION ALL ".join(
+            f"SELECT 1 FROM {t} x WHERE NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id = x.job_id)"
+            for t in self._PHASE_TABLE_NAMES
+        )
+        if not self._conn.execute(f"SELECT EXISTS ({orphan})").fetchone()[0]:
+            return
+        with self._transaction():
+            for table in self._PHASE_TABLE_NAMES:
+                self._conn.execute(
+                    f"DELETE FROM {table} WHERE NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id = {table}.job_id)"
+                )
+
+    def _drop_phases(self, job_id: int) -> None:
+        for table in self._PHASE_TABLE_NAMES:
+            self._conn.execute(f"DELETE FROM {table} WHERE job_id = ?", (job_id,))
+
+    def phase_snapshot(self, job_id: int) -> PhaseSnapshot:
+        """채팅의 원본 차례와 묶음·차례 한 문장·revision 을 한 읽기 트랜잭션에서. 없는 작업은 KeyError.
+
+        저장된 구간이 원본 차례와 맞지 않으면(원본을 밖에서 고친 경우) 조용히 빼지 않고 PhaseError.
+        """
+        with self._transaction(write=False):
+            return self._phase_snapshot(job_id)
+
+    def phase_rows(self, job_id: int) -> tuple[tuple[Phase, ...], dict[int, PhaseTurnNote], int]:
+        """묶음·차례 한 문장·revision 만 (원본 차례는 부르는 쪽이 캐시에서 가져온다). 검사는 부르는 쪽이 check_phases 로."""
+        with self._transaction(write=False):
+            return (*self._phase_rows(job_id), self._phase_revision(job_id))
+
+    def phase_backlog(self, job_ids: Collection[int]) -> dict[int, int]:
+        """끝난 작업별 아직 묶음에 넣지 않은 차례 수 (0 이거나 끝나지 않은 작업은 빠진다).
+
+        차례 수는 turn_backlog 와 같은 SQL 기준 (1 + .env 허용 안내문만 있는 것을 뺀 FOLLOW_UP 수). 분류한 차례는 1..M 이라
+        마지막 묶음의 end_index 가 M 이다.
+        """
+        ids = list(dict.fromkeys(job_ids))
+        found: dict[int, int] = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            rows = self._conn.execute(
+                "SELECT j.id, 1 + (SELECT COUNT(*) FROM events e WHERE e.job_id = j.id AND e.kind = ? "
+                "    AND TRIM(REPLACE(e.message, ?, ''), ' ' || char(9) || char(10) || char(13)) != '') AS total, "
+                "  COALESCE((SELECT MAX(p.end_index) FROM chat_phases p WHERE p.job_id = j.id), 0) AS done "
+                f"FROM jobs j WHERE j.status IN ('succeeded','failed','cancelled') "
+                f"AND j.id IN ({', '.join('?' * len(chunk))})",
+                (turns.FOLLOW_UP, turns.ALLOWED_NOTE, *chunk),
+            ).fetchall()
+            found.update({r["id"]: int(r["total"]) - int(r["done"]) for r in rows if r["total"] > r["done"]})
+        return found
+
+    def rename_phase(self, job_id: int, phase_id: int, name: str, *, expected_revision: int) -> int:
+        """사람이 이름을 정한다 (manual_name: 이후 모델이 덮어쓰지 않는다)."""
+        name = _phase_text(name, PHASE_NAME_CHARS, "묶음 이름")
+
+        def edit(snap: PhaseSnapshot) -> tuple[list[Phase], PhaseTurnNote | None]:
+            _phase_at(snap, phase_id)
+            return [dataclasses.replace(p, name=name, manual_name=True) if p.id == phase_id else p
+                    for p in snap.phases], None
+
+        return self._edit_phases(job_id, expected_revision, edit)
+
+    def shift_phase_boundary(
+        self, job_id: int, turn_id: int, direction: Literal["previous", "next"], *, expected_revision: int,
+    ) -> int:
+        """경계 차례를 이웃 묶음으로 옮긴다: 묶음의 첫 차례만 바로 앞 묶음으로(previous), 마지막 차례만 바로 뒤 묶음으로(next).
+
+        차례 하나뿐인 묶음에서 옮기면 그 묶음은 없어진다. 두 묶음의 요약은 구간의 차례 한 문장을 이은 글로 바꾼다.
+        """
+        def edit(snap: PhaseSnapshot) -> tuple[list[Phase], PhaseTurnNote | None]:
+            k = _classified_index(snap, turn_id)
+            phases = list(snap.phases)
+            i = next(n for n, p in enumerate(phases) if p.start_index <= k <= p.end_index)
+            cur = phases[i]
+            if direction == "previous":
+                if k != cur.start_index or i == 0:
+                    raise PhaseError("묶음의 첫 차례만 바로 앞 묶음으로 옮길 수 있습니다.")
+                pair = [_redraw(snap, phases[i - 1], end_index=k), _redraw(snap, cur, start_index=k + 1)]
+                lo = i - 1
+            elif direction == "next":
+                if k != cur.end_index or i == len(phases) - 1:
+                    raise PhaseError("묶음의 마지막 차례만 바로 뒤 묶음으로 옮길 수 있습니다.")
+                pair = [_redraw(snap, cur, end_index=k - 1), _redraw(snap, phases[i + 1], start_index=k)]
+                lo = i
+            else:
+                raise PhaseError(f"모르는 방향입니다: {direction}")
+            kept = [p for p in pair if p.start_index <= p.end_index]
+            return [*phases[:lo], *kept, *phases[lo + 2:]], None
+
+        return self._edit_phases(job_id, expected_revision, edit)
+
+    def split_phase(self, job_id: int, phase_id: int, at_turn_id: int, name: str, *, expected_revision: int) -> int:
+        """[a, b] 를 at_turn_id 의 차례 k 에서 [a, k-1], [k, b] 로 나눈다 (a < k <= b). 뒤 묶음 이름은 사람이 정한 것이다."""
+        name = _phase_text(name, PHASE_NAME_CHARS, "묶음 이름")
+
+        def edit(snap: PhaseSnapshot) -> tuple[list[Phase], PhaseTurnNote | None]:
+            cur = _phase_at(snap, phase_id)
+            k = _classified_index(snap, at_turn_id)
+            if not cur.start_index < k <= cur.end_index:
+                raise PhaseError("이 묶음의 둘째 차례부터 나눌 수 있습니다 (첫 차례나 다른 묶음의 차례에서는 나눌 수 없습니다).")
+            right = Phase(0, job_id, cur.position + 1, k, cur.end_index, name, "", True, "manual")
+            out: list[Phase] = []
+            for p in snap.phases:
+                out += [_redraw(snap, p, end_index=k - 1), _redraw(snap, right)] if p.id == phase_id else [p]
+            return out, None
+
+        return self._edit_phases(job_id, expected_revision, edit)
+
+    def merge_previous_phase(self, job_id: int, phase_id: int, *, expected_revision: int) -> int:
+        """바로 앞 묶음과 합친다. 앞 묶음의 id·이름·manual_name 을 남기고 이 묶음은 지운다."""
+        def edit(snap: PhaseSnapshot) -> tuple[list[Phase], PhaseTurnNote | None]:
+            cur = _phase_at(snap, phase_id)
+            phases = list(snap.phases)
+            i = phases.index(cur)
+            if i == 0:
+                raise PhaseError("첫 묶음은 앞 묶음과 합칠 수 없습니다.")
+            return [*phases[:i - 1], _redraw(snap, phases[i - 1], end_index=cur.end_index), *phases[i + 1:]], None
+
+        return self._edit_phases(job_id, expected_revision, edit)
+
+    def append_phase_decision(
+        self, job_id: int, decision: PhaseDecision, *, expected_revision: int, expected_source_token: str,
+    ) -> int:
+        """모델이 정한 대로 첫 미분류 차례(M+1)를 마지막 묶음에 붙이거나(continue) 새 묶음을 만든다(new).
+
+        continue 는 마지막 묶음의 요약을 새로 쓰고, 이름은 사람이 정하지 않았을 때만 바꾼다. 차례 한 문장도 함께 저장한다.
+        모델에게 묻는 사이 이름·경계가 바뀌었거나(revision) 원본 차례가 바뀌었으면(source_token) PhaseConflict.
+        """
+        def edit(snap: PhaseSnapshot) -> tuple[list[Phase], PhaseTurnNote | None]:
+            m = snap.classified
+            if m >= len(snap.turns) or snap.turns[m].turn_id != decision.turn_id:
+                raise PhaseError(f"지금 분류할 수 있는 차례는 {m + 1}번째 차례뿐입니다.")
+            turn = snap.turns[m]
+            if turn.active:
+                raise PhaseError("실행 중인 차례는 분류하지 않습니다.")
+            line = _phase_text(decision.line, PHASE_LINE_CHARS, "차례 한 문장", clip=True)
+            summary = _phase_text(decision.summary, PHASE_SUMMARY_CHARS, "묶음 요약", clip=True)
+            note = PhaseTurnNote(job_id, turn.turn_id, m + 1, line)
+            phases = list(snap.phases)
+            if decision.action == "new":
+                name = _phase_text(decision.name, PHASE_NAME_CHARS, "묶음 이름", clip=True)
+                return [*phases, Phase(0, job_id, len(phases) + 1, m + 1, m + 1, name, summary, False, "model")], note
+            if decision.action != "continue":
+                raise PhaseError(f"모르는 action 입니다: {decision.action!r}")
+            if not phases:
+                raise PhaseError("첫 차례는 새 묶음이어야 합니다.")
+            last = phases[-1]
+            name = last.name
+            if not last.manual_name and isinstance(decision.name, str) and decision.name.strip():
+                name = _phase_text(decision.name, PHASE_NAME_CHARS, "묶음 이름", clip=True)
+            return [*phases[:-1], dataclasses.replace(last, end_index=m + 1, summary=summary, name=name)], note
+
+        return self._edit_phases(job_id, expected_revision, edit, source_token=expected_source_token)
+
+    def _phase_snapshot(self, job_id: int) -> PhaseSnapshot:
+        job = self.get_job(job_id)
+        rows = self.turn_events(job_id)
+        found, queued = turns.split(job, rows)
+        phases, notes = self._phase_rows(job_id)
+        check_phases(found, phases, notes)
+        return PhaseSnapshot(
+            job, tuple(found), tuple(queued), phases, notes, self._phase_revision(job_id), _source_token(job, rows),
+        )
+
+    def _phase_rows(self, job_id: int) -> tuple[tuple[Phase, ...], dict[int, PhaseTurnNote]]:
+        phases = tuple(
+            Phase(r["id"], r["job_id"], r["position"], r["start_index"], r["end_index"], r["name"], r["summary"],
+                  bool(r["manual_name"]), r["boundary_source"])
+            for r in self._conn.execute("SELECT * FROM chat_phases WHERE job_id = ? ORDER BY position", (job_id,))
+        )
+        notes = {
+            r["turn_id"]: PhaseTurnNote(r["job_id"], r["turn_id"], r["turn_index"], r["line"])
+            for r in self._conn.execute("SELECT * FROM phase_turn_notes WHERE job_id = ?", (job_id,))
+        }
+        return phases, notes
+
+    def _phase_revision(self, job_id: int) -> int:
+        row = self._conn.execute("SELECT revision FROM chat_phase_state WHERE job_id = ?", (job_id,)).fetchone()
+        return int(row["revision"]) if row else 0
+
+    def _edit_phases(self, job_id: int, expected_revision: int, edit, *, source_token: str | None = None) -> int:
+        with self._transaction():
+            snap = self._phase_snapshot(job_id)
+            if snap.revision != expected_revision:
+                raise PhaseConflict(f"채팅 #{job_id} 의 묶음이 그사이 바뀌었습니다 (revision {expected_revision} → {snap.revision}).")
+            if source_token is not None and snap.source_token != source_token:
+                raise PhaseConflict(f"채팅 #{job_id} 의 차례가 그사이 바뀌었습니다.")
+            phases, note = edit(snap)
+            phases = [dataclasses.replace(p, position=n) for n, p in enumerate(phases, 1)]
+            notes = dict(snap.notes)
+            if note is not None:
+                notes[note.turn_id] = note
+            check_phases(snap.turns, phases, notes)
+            self._save_phases(job_id, snap.phases, phases)
+            if note is not None:
+                self._conn.execute(
+                    "INSERT INTO phase_turn_notes(job_id, turn_id, turn_index, line) VALUES (?, ?, ?, ?)",
+                    (job_id, note.turn_id, note.turn_index, note.line),
+                )
+            self._conn.execute(
+                "INSERT INTO chat_phase_state(job_id, revision) VALUES (?, 1) "
+                "ON CONFLICT(job_id) DO UPDATE SET revision = chat_phase_state.revision + 1",
+                (job_id,),
+            )
+            return self._phase_revision(job_id)
+
+    def _save_phases(self, job_id: int, before: Iterable[Phase], after: list[Phase]) -> None:
+        """구간을 통째로 다시 쓴다 (트랜잭션 안에서 부른다). 지웠다 다시 넣어 position·start_index UNIQUE 가 중간에 부딪히지 않는다.
+
+        남은 묶음은 id·created_at 을 그대로 두고, 바뀐 묶음만 updated_at 을 고친다. id 는 다시 쓰지 않는다 (AUTOINCREMENT).
+        """
+        now = time.time()
+        old = {p.id: p for p in before}
+        stamps = {
+            r["id"]: (r["created_at"], r["updated_at"])
+            for r in self._conn.execute("SELECT id, created_at, updated_at FROM chat_phases WHERE job_id = ?", (job_id,))
+        }
+        self._conn.execute("DELETE FROM chat_phases WHERE job_id = ?", (job_id,))
+        for p in after:
+            values = (job_id, p.position, p.start_index, p.end_index, p.name, p.summary, int(p.manual_name),
+                      p.boundary_source)
+            if p.id in old:
+                created, updated = stamps[p.id]
+                self._conn.execute(
+                    "INSERT INTO chat_phases(id, job_id, position, start_index, end_index, name, summary, manual_name, "
+                    "boundary_source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (p.id, *values, created, updated if p == old[p.id] else now),
+                )
+            else:
+                self._conn.execute(
+                    "INSERT INTO chat_phases(job_id, position, start_index, end_index, name, summary, manual_name, "
+                    "boundary_source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (*values, now, now),
+                )
+
     def get_jobs(self, job_ids: Collection[int]) -> dict[int, Job]:
         """여러 작업을 한 번에 읽는다 (없는 번호는 빠진다)."""
         ids = list(dict.fromkeys(job_ids))
@@ -968,6 +1361,66 @@ def _turn_link(row: sqlite3.Row) -> TurnLink:
     return TurnLink(
         row["job_id"], row["turn_id"], row["bundle_id"], row["asked_at"], bool(row["manual"]), row["line"], row["source"],
     )
+
+
+def check_phases(found: Iterable[turns.Turn], phases: Iterable[Phase], notes: Mapping[int, PhaseTurnNote]) -> None:
+    """연속성 불변식. 묶음은 position 1..K, 첫 start 1, 앞.end + 1 = 뒤.start 로 1..M 을 빈틈·겹침 없이 덮고 (M <= 차례 수),
+    차례 한 문장은 분류한 차례 1..M 마다 정확히 하나이며 원본 차례의 turn_id·index 와 맞는다. 어기면 PhaseError."""
+    found = list(found)
+    expected = 1
+    for n, phase in enumerate(phases, 1):
+        if phase.position != n or phase.start_index != expected or phase.end_index < phase.start_index:
+            raise PhaseError(f"묶음 구간이 이어지지 않습니다 ({n}번째 묶음 {phase.start_index}~{phase.end_index}).")
+        expected = phase.end_index + 1
+    classified = expected - 1
+    if classified > len(found):
+        raise PhaseError(f"묶음이 없는 차례를 가리킵니다 (분류 {classified}개, 차례 {len(found)}개).")
+    want = {t.turn_id: t.index for t in found[:classified]}
+    if {turn_id: note.turn_index for turn_id, note in notes.items()} != want:
+        raise PhaseError("차례 한 문장이 원본 차례와 맞지 않습니다.")
+
+
+def _source_token(job: Job, rows: Iterable[EventRow]) -> str:
+    """차례 나누기(turns.split)에 영향을 주는 원본 값의 지문. 알고리즘 버전을 앞에 붙인다."""
+    last = max((r.id for r in rows), default=0)
+    raw = json.dumps([last, job.status, job.finished_at, job.result, job.created_at, job.prompt], ensure_ascii=False)
+    return f"{_SOURCE_TOKEN_VERSION}:{hashlib.sha256(raw.encode()).hexdigest()[:32]}"
+
+
+def _phase_text(value: object, limit: int, what: str, *, clip: bool = False) -> str:
+    """한 줄로 정리한 글. 비었으면 PhaseError, limit 을 넘으면 clip 이면 자르고 아니면(사람이 쓴 이름) PhaseError."""
+    flat = " ".join(printable(value).split()) if isinstance(value, str) else ""  # 터미널 제어 문자는 저장하지 않는다
+    if not flat:
+        raise PhaseError(f"{what}이(가) 비어 있습니다.")
+    if len(flat) > limit:
+        if not clip:
+            raise PhaseError(f"{what}은(는) {limit}자까지입니다.")
+        return turns.clip(flat, limit)
+    return flat
+
+
+def _phase_at(snap: PhaseSnapshot, phase_id: int) -> Phase:
+    for phase in snap.phases:
+        if phase.id == phase_id:
+            return phase
+    raise PhaseError(f"채팅 #{snap.job.id} 에 묶음 {phase_id} 이(가) 없습니다.")
+
+
+def _classified_index(snap: PhaseSnapshot, turn_id: int) -> int:
+    """묶음에 든 차례의 index. 없는 차례거나 아직 묶음에 넣지 않은 차례면 PhaseError."""
+    for turn in snap.turns[:snap.classified]:
+        if turn.turn_id == turn_id:
+            return turn.index
+    raise PhaseError(f"채팅 #{snap.job.id} 의 묶음에 든 차례가 아닙니다: {turn_id}")
+
+
+def _redraw(snap: PhaseSnapshot, phase: Phase, **bounds: int) -> Phase:
+    """경계를 사람이 바꾼 묶음. 요약은 새 구간의 차례 한 문장을 순서대로 이어 PHASE_SUMMARY_CHARS 자로 줄인 글로 바꾼다
+    (이후 continue 로 차례가 붙으면 모델이 새로 쓴다)."""
+    phase = dataclasses.replace(phase, boundary_source="manual", **bounds)
+    lines = [snap.notes[t.turn_id].line for t in snap.turns[phase.start_index - 1:phase.end_index] if t.turn_id in snap.notes]
+    summary = turns.clip(" ".join(lines), PHASE_SUMMARY_CHARS)
+    return dataclasses.replace(phase, summary=summary or phase.summary)
 
 
 def _group_name(name: str) -> str:

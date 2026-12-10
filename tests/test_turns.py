@@ -202,7 +202,7 @@ def test_turn_events는_필요한_이벤트만_시작_오류는_본문_없이_�
     store.close()
 
 
-# ── 묶음 보여 주기 조립 (topics.panel_bundles·cli_bundles, TUI·CLI 공용) ─────────────────────
+# ── 묶음 보여 주기 조립 (topics.panel_phases·phase_detail, TUI·CLI 공용) ─────────────────────
 
 
 def _done_job(store: Store, prompt: str, repo: str = "/r") -> int:
@@ -220,64 +220,101 @@ def _more(store: Store, job: int, prompt: str, finish: bool = True) -> int:
     return store.last_follow_up(job).id
 
 
-def test_panel_bundles는_선택한_채팅의_차례가_든_묶음을_최근_것부터_보여준다(tmp_path):
+def _decide(store: Store, job: int, action: str, name: str = "", line: str = "한 일") -> int:
+    """첫 미분류 차례를 모델이 정한 것처럼 묶는다. 새 revision."""
+    from coliday.store import PhaseDecision
+
+    snap = store.phase_snapshot(job)
+    turn = snap.turns[snap.classified]
+    return store.append_phase_decision(
+        job, PhaseDecision(turn.turn_id, action, name, f"{name or '이어서'} 요약", line),
+        expected_revision=snap.revision, expected_source_token=snap.source_token,
+    )
+
+
+def test_panel_phases는_선택한_채팅의_묶음을_시간순으로_보이고_미분류와_대기를_끝에_둔다(tmp_path):
     from coliday import topics
-    from coliday.store import TurnAnswer
 
     store = Store(tmp_path / "jobs.db")
     a = _done_job(store, "주문 취소")
     login = _more(store, a, "로그인도")
-    b = _done_job(store, "다른 채팅의 주문 취소")
-    order = store.assign_turns(a, [TurnAnswer(0, None, "주문 취소")], expect={})[0]
-    alone = store.assign_turns(
-        a, [TurnAnswer(login, None, "로그인", "로그인 고침")], expect={}
-    )[login]
-    store.move_turns(b, [0], order)
+    b = _done_job(store, "다른 채팅")
+    _decide(store, a, "new", "주문 취소", "취소 함")
+    _decide(store, a, "new", "로그인", "로그인 고침")
+    _decide(store, b, "new", "다른 일")
+    loose = _more(store, a, "아직 안 묶음")
     running = _more(store, a, "아직 하는 중", finish=False)
     store.queue_message(a, "대기 요청")
 
-    view = topics.panel_bundles(store, a)
-    assert [v.bundle.name for v in view.bundles] == [
-        "로그인",
-        "주문 취소",
-    ]  # 혼자인 묶음도 보이고, 이 채팅의 최근 차례가 든 묶음이 위
-    first, second = view.bundles
-    assert (first.turn_count, first.job_ids, first.hidden) == (1, (a,), 0)
-    assert [(t.job.id, t.turn.index, t.link.line) for t in first.turns] == [
-        (a, 2, "로그인 고침")
-    ]
-    assert [(t.job.id, t.turn.turn_id) for t in second.turns] == [
-        (b, 0),
-        (a, 0),
-    ]  # 다른 채팅 차례도, 최근 것부터
-    assert second.job_ids == (b, a) and second.last_at == second.turns[0].link.asked_at
-    assert [(t.turn.turn_id, t.turn.state, t.link) for t in view.loose] == [
-        (running, "queued", None)
-    ]
-    assert view.queued == ("대기 요청",) and view.more == 0
-    assert topics.panel_bundles(store, 999) == topics.BundleList((), ())
-    assert alone != order
+    view = topics.panel_phases(store, a)
+    assert (view.job_id, view.revision, view.more) == (a, 2, 0)
+    assert [(v.phase.position, v.phase.name, v.turn_count, v.hidden) for v in view.phases] == [
+        (1, "주문 취소", 1, 0), (2, "로그인", 1, 0),
+    ]  # 다른 채팅의 묶음은 없다
+    assert [(t.turn.turn_id, t.note.line) for t in view.phases[1].turns] == [(login, "로그인 고침")]
+    assert [(t.turn.turn_id, t.turn.state, t.note) for t in view.loose] == [(loose, "done", None), (running, "queued", None)]
+    assert view.queued == ("대기 요청",)
+    assert topics.panel_phases(store, 999) == topics.PhaseList(999, 0, (), (), (), 0)
     store.close()
 
 
-def test_panel_bundles는_묶음마다_최근_N개와_이_채팅_차례를_더_넣고_나머지는_센다(
-    tmp_path,
-):
+def test_panel_phases는_앞쪽_묶음과_앞쪽_차례만_보이고_빠진_수를_센다(tmp_path):
     from coliday import topics
-    from coliday.store import TurnAnswer
 
     store = Store(tmp_path / "jobs.db")
-    mine = _done_job(store, "내 채팅")
-    bundle = store.assign_turns(mine, [TurnAnswer(0, None, "긴 일")], expect={})[0]
-    for n in range(4):
-        store.move_turns(_done_job(store, f"다른 {n}"), [0], bundle)
-    view = topics.panel_bundles(store, mine, recent=2, extra=1)
-    [item] = view.bundles
-    assert [t.job.id for t in item.turns] == [5, 4, mine] and (
-        item.turn_count,
-        item.hidden,
-    ) == (5, 2)
-    assert topics.panel_bundles(store, mine, recent=2, extra=0).bundles[0].hidden == 3
+    job = _done_job(store, "1")
+    for n in range(2, 9):
+        _more(store, job, str(n))
+    _decide(store, job, "new", "긴 일")
+    for _ in range(4):
+        _decide(store, job, "continue")
+    for n in range(3):
+        _decide(store, job, "new", f"짧은 일 {n}")
+    view = topics.panel_phases(store, job, per_phase=2, max_phases=3)
+    assert [v.phase.position for v in view.phases] == [1, 2, 3] and view.more == 1
+    first = view.phases[0]
+    assert [t.turn.index for t in first.turns] == [1, 2] and (first.turn_count, first.hidden) == (5, 3)
+    cache = topics.TurnCache()
+    assert topics.panel_phases(store, job, per_phase=2, max_phases=3, cache=cache) == view   # 캐시를 써도 같다
+    detail = topics.phase_detail(store, job, first.phase.id)
+    assert [t.turn.index for t in detail.turns] == [1, 2, 3, 4, 5] and detail.revision == view.revision
+    assert all(t.note is not None for t in detail.turns)
+    store.close()
+
+
+def test_phase_detail은_다른_채팅이나_사라진_묶음이면_PhaseError(tmp_path):
+    import pytest
+
+    from coliday import topics
+    from coliday.store import PhaseError
+
+    store = Store(tmp_path / "jobs.db")
+    a, b = _done_job(store, "가"), _done_job(store, "나")
+    _decide(store, a, "new", "가 일")
+    [phase] = store.phase_snapshot(a).phases
+    with pytest.raises(PhaseError):
+        topics.phase_detail(store, b, phase.id)
+    with pytest.raises(KeyError):
+        topics.phase_detail(store, 999, phase.id)
+    store.close()
+
+
+def test_panel_phases는_캐시와_묶음이_어긋나면_한_스냅샷으로_다시_읽는다(tmp_path, monkeypatch):
+    from coliday import topics
+
+    store = Store(tmp_path / "jobs.db")
+    job = _done_job(store, "가")
+    cache = topics.TurnCache()
+    assert topics.panel_phases(store, job, cache=cache).loose
+    turn = _more(store, job, "나")
+    with monkeypatch.context() as m:
+        m.setattr(cache, "get", lambda s, ids: {})                                      # 캐시에서는 지워진 채팅
+        assert topics.panel_phases(store, job, cache=cache) == topics.PhaseList(job, 0, (), (), (), 0)
+    stale = {job: (store.get_job(job), [], [])}
+    monkeypatch.setattr(cache, "get", lambda s, ids: stale)                            # 캐시가 낡았다
+    _decide(store, job, "new", "가 일")
+    view = topics.panel_phases(store, job, cache=cache)
+    assert [t.turn.turn_id for t in view.phases[0].turns] == [0] and [t.turn.turn_id for t in view.loose] == [turn]
     store.close()
 
 
@@ -340,20 +377,4 @@ def test_TurnCache는_작업을_읽은_직후_시작한_후속_요청을_다음_
     assert writer.delete_job(job_id)
     assert cache.get(store, [job_id]) == {}
     writer.close()
-    store.close()
-
-
-def test_cli_bundles는_최근에_차례가_든_묶음부터_보이고_안_묶인_차례를_모은다(tmp_path):
-    from coliday import topics
-    from coliday.store import TurnAnswer
-
-    store = Store(tmp_path / "jobs.db")
-    a = _done_job(store, "첫")
-    old = store.assign_turns(a, [TurnAnswer(0, None, "옛 일")], expect={})[0]
-    b = _done_job(store, "둘째")
-    new = store.assign_turns(b, [TurnAnswer(0, None, "새 일")], expect={})[0]
-    loose = _more(store, b, "아직 안 묶음")
-    view = topics.cli_bundles(store, store.list_jobs(100), per_bundle=1)
-    assert [v.bundle.id for v in view.bundles] == [new, old]
-    assert [(t.job.id, t.turn.turn_id) for t in view.loose] == [(b, loose)]
     store.close()

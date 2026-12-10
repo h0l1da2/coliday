@@ -17,6 +17,7 @@ from coliday.store import FOLLOW_UP, Store
 FAKE = Path(__file__).parent / "fixtures" / "fake_claude.py"
 FAKE_CODEX = Path(__file__).parent / "fixtures" / "fake_codex.py"
 SRC = Path(__file__).parents[1] / "src"
+_REAL_SPAWN_PENDING = topics.spawn_pending
 
 
 @pytest.fixture
@@ -38,6 +39,8 @@ def env(tmp_path, monkeypatch):
     fake_open.chmod(0o755)
     monkeypatch.setenv("COLIDAY_OPEN_BIN", str(fake_open))
     monkeypatch.setenv("PYTHONPATH", str(SRC) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    # 취소하면 백그라운드 묶기를 띄운다: 테스트에서는 실제 프로세스를 띄우지 않고 부른 것만 남긴다.
+    monkeypatch.setattr(topics, "spawn_pending", lambda cfg, *, job_id, max_calls=60: None)
     return tmp_path
 
 
@@ -129,10 +132,112 @@ def test_cancel은_실행중인_작업을_종료하고_상태를_덮어쓰지_�
     assert cli.main(["cancel", "1"]) == 0
 
     # 테스트 프로세스가 worker 의 부모라 직접 회수한다 (실제로는 run 이 먼저 끝나 init 이 회수).
-    _wait(lambda: os.waitpid(pid, os.WNOHANG)[0] == pid)
+    _wait(lambda: _reaped(pid))
     claude_pid = json.loads((env / "args.json").read_text())["pid"]
     _wait(lambda: not jobs.alive(claude_pid))  # 같은 프로세스 그룹의 claude 도 종료돼야 한다
     assert store.get_job(1).status == "cancelled"
+
+
+def test_실행_중에_취소하면_worker_종료_훅_대신_백그라운드_묶기를_띄워_차례를_묶는다(env, repo, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SLEEP", "30")
+    _topic(monkeypatch, _new("취소된 작업"))
+    assert cli.main(["run", "x", "-C", str(repo), "-d"]) == 0
+    store = _store()
+    _wait(lambda: store.get_job(1).status == "running")
+    pid = store.get_job(1).pid
+    _wait(lambda: (env / "args.json").exists())
+    calls = []
+
+    def spawn(cfg, *, job_id, max_calls=60):  # 분리된 프로세스 대신 같은 일을 바로 한다
+        calls.append(job_id)
+        topics.classify_job(cfg, store, job_id, max_calls=max_calls)
+
+    monkeypatch.setattr(topics, "spawn_pending", spawn)
+
+    assert cli.main(["cancel", "1"]) == 0
+
+    _wait(lambda: _reaped(pid))
+    assert store.get_job(1).status == "cancelled"
+    assert calls == [1]
+    assert _phases(store, 1) == [(1, "취소된 작업", 1, 1)]
+
+
+def _fake_worker(*argv):
+    """취소 경합을 재현할 가짜 worker (자기 세션의 리더: jobs.cancel 의 killpg 대상)."""
+    return subprocess.Popen(list(argv) or ["sleep", "30"], start_new_session=True)
+
+
+def test_queued로_읽은_뒤_worker가_시작했어도_취소는_그_worker를_끝내고_끝난_뒤에_묶는다(env, repo, monkeypatch):
+    """cancel 이 queued 작업을 읽은 뒤 finish_job 전에 worker 가 start_job 을 마치는 순서를 주입한다."""
+    cfg = config.load()
+    store, other = _store(), _store()  # 취소하는 쪽과 worker 쪽의 DB 연결
+    job = store.create_job(prompt="p", repo=str(repo), workdir=str(repo), model=None)
+    stale = store.get_job(job.id)
+    assert stale.status == "queued" and stale.pid is None
+    worker_proc = _fake_worker()
+    real_finish = store.finish_job
+
+    def finish_after_worker_started(job_id, status, **kw):
+        assert other.start_job(job_id, worker_proc.pid)  # worker 가 먼저 시작했다
+        return real_finish(job_id, status, **kw)
+
+    monkeypatch.setattr(store, "finish_job", finish_after_worker_started)
+    seen = []
+    monkeypatch.setattr(topics, "spawn_pending",
+                        lambda cfg, *, job_id, max_calls=60: seen.append((job_id, worker_proc.poll() is not None)))
+    try:
+        assert jobs.cancel(store, stale, cfg)
+        assert worker_proc.wait(timeout=5) is not None             # SIGTERM 을 받아 끝났다 (읽어 둔 pid 는 None 이었다)
+        assert seen == [(job.id, True)]                             # 묶기는 worker 가 끝난 뒤에 띄웠다
+        assert store.get_job(job.id).status == "cancelled"
+    finally:
+        if worker_proc.poll() is None:
+            worker_proc.kill()
+
+
+def test_취소한_worker가_끝나지_않으면_취소_뒤_묶기를_띄우지_않고_이유를_남긴다(env, repo, monkeypatch):
+    import signal
+    cfg = config.load()
+    store = _store()
+    job = store.create_job(prompt="p", repo=str(repo), workdir=str(repo), model=None)
+    ready = env / "worker-ready"
+    worker_proc = _fake_worker("sh", "-c", f"trap '' TERM; touch '{ready}'; exec sleep 30")  # SIGTERM 을 무시한다
+    _wait(ready.exists)  # trap 을 건 뒤에 취소한다
+    assert store.start_job(job.id, worker_proc.pid)
+    monkeypatch.setattr(jobs, "_CANCEL_WAIT_SEC", 0.3)
+    seen = []
+    monkeypatch.setattr(topics, "spawn_pending", lambda cfg, *, job_id, max_calls=60: seen.append(job_id))
+    try:
+        assert jobs.cancel(store, store.get_job(job.id), cfg)
+        assert seen == [] and store.get_job(job.id).status == "cancelled"
+        assert "끝나지 않아" in (cfg.job_dir(job.id) / "topic.log").read_text()
+    finally:
+        os.killpg(worker_proc.pid, signal.SIGKILL)
+        worker_proc.wait(timeout=5)
+
+
+def test_취소_뒤_묶기를_띄우지_못해도_취소는_그대로이고_이유만_남는다(env, repo, monkeypatch):
+    store = _store()
+    job = store.create_job(prompt="p", repo=str(repo), workdir=str(repo), model=None)
+    assert store.start_job(job.id, 0)
+
+    def broken(cfg, *, job_id, max_calls=60):
+        raise OSError("프로세스를 띄울 수 없음")
+
+    monkeypatch.setattr(topics, "spawn_pending", broken)
+    assert cli.main(["cancel", str(job.id)]) == 0
+    assert store.get_job(job.id).status == "cancelled"
+    assert "프로세스를 띄울 수 없음" in (config.load().job_dir(job.id) / "topic.log").read_text()
+
+
+def test_묶을_차례가_없으면_취소해도_백그라운드_묶기를_띄우지_않는다(env, repo, monkeypatch):
+    store = _store()
+    job = store.create_job(prompt="p", repo=str(repo), workdir=str(repo), model=None)
+    spawned = []
+    monkeypatch.setattr(topics, "spawn_pending", lambda cfg, *, job_id, max_calls=60: spawned.append(job_id))
+    monkeypatch.setattr(topics, "pending", lambda store, limit=100, *, job_id=None: [])
+    assert cli.main(["cancel", str(job.id)]) == 0
+    assert store.get_job(job.id).status == "cancelled" and spawned == []
 
 
 def test_대기중에_취소된_작업은_worker가_running으로_덮어쓰지_않는다(env, repo):
@@ -227,7 +332,7 @@ def test_rm은_worktree가_이미_없는_작업도_지우고_실행중이면_거
     assert cli.main(["rm", "2"]) == 2
     assert store.get_job(2).status == "running"
     cli.main(["cancel", "2"])
-    _wait(lambda: os.waitpid(pid, os.WNOHANG)[0] == pid)
+    _wait(lambda: _reaped(pid))
 
 
 def test_continue는_같은_worktree에서_이전_세션을_resume한다(env, repo, capsys):
@@ -275,7 +380,7 @@ def test_실행중인_작업에_보낸_요청은_지금_실행이_끝나면_같�
     assert [e.message for e in store.events(1) if e.kind == "queued"] == ["추가 요청 1", "추가 요청 2"]
     assert store.get_job(1).status == "running" and store.last_follow_up(1) is None
 
-    _wait(lambda: os.waitpid(pid, os.WNOHANG)[0] == pid, timeout=30)  # 같은 worker 가 두 번째 실행까지 마친다
+    _wait(lambda: _reaped(pid), timeout=30)  # 같은 worker 가 두 번째 실행까지 마친다
     job = store.get_job(1)
     assert job.status == "succeeded" and job.cost_usd == pytest.approx(0.10)
     recorded = json.loads((env / "args.json").read_text())
@@ -294,7 +399,7 @@ def test_취소한_작업에_대기시킨_요청은_전달하지_않는다(env, 
     cli.main(["continue", "1", "나중에", "-d"])
 
     cli.main(["cancel", "1"])
-    _wait(lambda: os.waitpid(pid, os.WNOHANG)[0] == pid)
+    _wait(lambda: _reaped(pid))
 
     assert store.get_job(1).status == "cancelled"
     assert not any(e.kind in ("queued", "prompt") for e in store.events(1))
@@ -813,7 +918,7 @@ def test_실행중에는_결과물_폴더를_정리하지_않는다(env, repo, m
     assert (work / "shot.png").is_file() and (work / "check.js").is_file()  # 옮기지 않았다
 
     cli.main(["cancel", "1"])
-    _wait(lambda: os.waitpid(pid, os.WNOHANG)[0] == pid)
+    _wait(lambda: _reaped(pid))
     assert cli.main(["open", "1"]) == 0      # 끝난 뒤에 열면 정리된다
     root = config.load().artifacts_dir(1)
     assert (root / "verify-shot.png").is_file() and (root / "_other" / "verify" / "check.js").is_file()
@@ -1117,6 +1222,14 @@ def test_prompt는_codex_팀장이면_셸로_맡기는_지시문을_보여준다
     cli.main(["prompt", "lead"])
     out = capsys.readouterr().out
     assert "모델: codex" in out and "## 팀원에게 맡기는 방법" in out and "## 직접 처리하는 일" in out
+
+
+def _reaped(pid: int) -> bool:
+    """테스트 프로세스가 부모인 worker 를 회수한다. 취소(jobs.cancel)가 worker 가 끝나기를 기다리며 이미 회수했으면 True."""
+    try:
+        return os.waitpid(pid, os.WNOHANG)[0] == pid
+    except ChildProcessError:
+        return True
 
 
 def _wait(cond, timeout=15.0):
@@ -1664,137 +1777,161 @@ def test_rm은_하위_작업을_어디로_옮겼는지_알린다(env, tmp_path, 
     assert "하위 작업" not in capsys.readouterr().out
 
 
-# ── 자동 묶음: 채팅의 차례를 일 단위로 묶기 (topics) ─────────────────────────────────────
-def _answer(monkeypatch, *items, summaries=None, var="FAKE_CLAUDE_TOPIC"):
-    """모델의 답. items 는 (차례 번호, 기존 묶음 번호 또는 None, 새 묶음 이름, 한 줄)."""
-    turns_ = [{"turn": n, "bundle": b, "name": name, "line": line} for n, b, name, line in items]
-    if summaries is None:
-        summaries = [{"bundle": b, "name": name, "summary": f"{name or b} 요약"} for _, b, name, _ in items]
-    monkeypatch.setenv(var, json.dumps({"turns": turns_, "summaries": summaries}, ensure_ascii=False))
+# ── 묶음: 한 채팅 안의 시간순 단계 (topics) ─────────────────────────────────────
+def _topic(monkeypatch, *answers, var="FAKE_CLAUDE_TOPIC"):
+    """가짜 모델의 답 (호출 순서대로). 각 답은 dict(turn_id 는 질문에서 채운다), "fail", 또는 그대로 줄 글."""
+    value = answers[0] if len(answers) == 1 else list(answers)
+    monkeypatch.setenv(var, value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
 
 
-def _old_topic(store, job_id, name="", topic_id=None, line=""):
-    """옛 버전(채팅 단위 자동 묶음)이 쓰던 대로 topics·job_topics 에 쓴다 (이 버전에는 이 표에 쓰는 코드가 없다)."""
-    if topic_id is None:
-        topic_id = store._conn.execute(
-            "INSERT INTO topics(repo, name) VALUES ((SELECT repo FROM jobs WHERE id = ?), ?)", (job_id, name)
-        ).lastrowid
-    store._conn.execute("INSERT OR REPLACE INTO job_topics(job_id, topic_id, manual, line) VALUES (?, ?, 0, ?)",
-                        (job_id, topic_id, line))
-    return topic_id
+def _new(name, line="한 일", summary=None):
+    return {"action": "new", "name": name, "summary": summary or f"{name} 요약", "line": line}
 
 
-def _old_names(store):
-    return [r[0] for r in store._conn.execute("SELECT name FROM topics ORDER BY id")]
+def _cont(line="이어서 함", summary="이어서 한 요약", name=""):
+    return {"action": "continue", "name": name, "summary": summary, "line": line}
 
 
-def _link(store, job_id, turn_id=0):
-    return store.turn_links([job_id]).get((job_id, turn_id))
+def _phases(store, job_id):
+    snap = store.phase_snapshot(job_id)
+    return [(p.position, p.name, p.start_index, p.end_index) for p in snap.phases]
+
+
+def _classified(store, job_id):
+    return store.phase_snapshot(job_id).classified
 
 
 def _asked(env, index=-1):
     return json.loads((env / "topic.jsonl").read_text().splitlines()[index])["stdin"]
 
 
-def test_작업이_끝나면_차례_하나를_팀장_모델로_묶고_도구_없이_한_번만_묻는다(env, repo, monkeypatch):
+def _calls(env):
+    path = env / "topic.jsonl"
+    return len(path.read_text().splitlines()) if path.is_file() else 0
+
+
+def _legacy_rows(store):
+    return [store._conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in ("topics", "job_topics", "bundles", "turn_bundles")]
+
+
+def _finished(store, repo, prompt="주문 취소", *follow_ups):
+    """끝난 채팅 하나 (이어서 시킨 차례 포함). 작업 번호."""
+    job = store.create_job(prompt=prompt, repo=str(repo), workdir=str(repo), model=None).id
+    store.add_event(job, "팀장", "result", f"{prompt} 보고")
+    store.finish_job(job, "succeeded")
+    for text in follow_ups:
+        assert store.requeue_job(job, text)
+        store.add_event(job, "팀장", "result", f"{text} 보고")
+        store.finish_job(job, "succeeded")
+    return job
+
+
+def _reply(answers, calls=None):
+    """topics._answer 대신 쓸 함수: 질문의 turn_id 를 채운 답을 차례로 돌려준다."""
+    import re
+
+    def reply(cfg, question, job, cwd):
+        if calls is not None:
+            calls.append((job.id, question))
+        item = answers.pop(0) if len(answers) > 1 else answers[0]
+        if callable(item):
+            item = item(question, job)
+        if isinstance(item, dict):
+            turn_id = int(re.search(r"^turn_id=(\d+)", question, re.M).group(1))
+            return json.dumps({"turn_id": turn_id, **item}, ensure_ascii=False)
+        if isinstance(item, Exception):
+            raise item
+        return item
+    return reply
+
+
+def test_작업이_끝나면_차례_하나를_팀장_모델로_한_번_묻고_새_묶음을_만든다(env, repo, monkeypatch):
     monkeypatch.setenv("FAKE_CLAUDE_TOPIC_ARGS", str(env / "topic.jsonl"))
     assert cli.main(["run", "주문 취소 API 추가", "-C", str(repo)]) == 0
     store = _store()
-    _wait(lambda: _link(store, 1) is not None)
+    _wait(lambda: _classified(store, 1) == 1)
 
-    [bundle] = store.bundles()
-    assert (bundle.name, bundle.summary, bundle.repo) == ("주문 취소", "주문 취소 API 를 만들었다.", str(repo))
-    link = _link(store, 1)
-    assert (link.bundle_id, link.line, link.source, link.manual) == (bundle.id, "취소 API 추가", "model", False)
-    assert _old_names(store) == [] and store._conn.execute("SELECT COUNT(*) FROM job_topics").fetchone()[0] == 0   # 옛 표에는 쓰지 않는다
+    snap = store.phase_snapshot(1)
+    [phase] = snap.phases
+    assert (phase.position, phase.name, phase.summary, phase.manual_name, phase.boundary_source) == (
+        1, "주문 취소", "주문 취소 API 를 만들었다.", False, "model")
+    assert snap.notes[0].line == "취소 API 추가" and snap.revision == 1
+    assert _legacy_rows(store) == [0, 0, 0, 0]                                        # 옛 표에는 쓰지 않는다
     [call] = [json.loads(line) for line in (env / "topic.jsonl").read_text().splitlines()]
     argv = call["argv"]
     assert argv[argv.index("--tools") + 1] == "" and "--no-session-persistence" in argv   # 파일을 읽거나 명령을 실행하지 않는다
     assert argv[argv.index("--model") + 1] == store.get_job(1).model                        # 팀장이 쓴 모델
     assert Path(call["cwd"]).resolve() == (config.load().home / "topics").resolve()         # 프로젝트 밖에서 실행한다
-    assert "[1] 채팅 #1 · 1번째 요청" in call["stdin"] and "[2]" not in call["stdin"]
+    assert "turn_id=0 · 1번째 요청 · 상태 완료" in call["stdin"] and "(없음: 첫 차례라 new 다)" in call["stdin"]
     assert "주문 취소 API 추가" in call["stdin"] and "최종 보고: 완료" in call["stdin"]
-    assert "(없음: 새 묶음을 만든다)" in call["stdin"] and "이전 차례 —" not in call["stdin"]
+    assert "# 앞 차례" not in call["stdin"] and "채팅: #1" in call["stdin"]
     assert json.loads((env / "args.json").read_text())["stdin"] == "주문 취소 API 추가"      # 팀장 실행 기록은 그대로다
+    assert (config.load().home / "phase-locks" / "1.lock").is_file()                     # 채팅별 잠금
 
 
-def test_기존_묶음을_고르면_거기에_넣고_요약만_고쳐_쓰며_없는_번호면_새로_만든다(env, repo, monkeypatch):
+def test_이어서_시키면_직전_묶음에_잇거나_새_묶음을_만들고_A_B_A는_묶음_셋이다(env, repo, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_TOPIC_ARGS", str(env / "topic.jsonl"))
     cli.main(["run", "주문 취소 API 추가", "-C", str(repo), "--no-worktree"])
     store = _store()
-    _wait(lambda: _link(store, 1) is not None)
+    _wait(lambda: _classified(store, 1) == 1)
 
-    monkeypatch.setenv("FAKE_CLAUDE_TOPIC_ARGS", str(env / "topic.jsonl"))
-    _answer(monkeypatch, (1, 1, "다른 이름", "환불 추가"), summaries=[{"bundle": 1, "summary": "취소 API 와 환불을 만들었다."}])
-    cli.main(["run", "환불 처리", "-C", str(repo), "--no-worktree"])
-    _wait(lambda: _link(store, 2) is not None)
-    [bundle] = store.bundles()
-    assert (bundle.name, bundle.summary) == ("주문 취소", "취소 API 와 환불을 만들었다.")   # 이름은 처음 정한 그대로
-    assert _link(store, 2).bundle_id == 1 and _link(store, 2).line == "환불 추가"
+    _topic(monkeypatch, _cont("환불 추가", "취소와 환불 API 를 만들었다.", name="주문 취소·환불"))
+    assert cli.main(["continue", "1", "환불도 해줘"]) == 0
+    _wait(lambda: _classified(store, 1) == 2)
     asked = _asked(env)
-    assert '"bundle": 1,' in asked and "주문 취소 API 를 만들었다." in asked                 # 기존 묶음을 보여 주고 고르게 한다
+    assert "turn_id=" + str(store.last_follow_up(1).id) + " · 2번째 요청" in asked   # 새 차례만 묻는다
+    head, rest = asked.split("# 직전 묶음")
+    assert '"name": "주문 취소"' in rest and "1~1번째 요청" in rest
+    context = rest.split("# 앞 차례")[1].split("# 이번 차례")[0]
+    assert "1번째 요청: 주문 취소 API 추가 / 한 일: 취소 API 추가" in context              # 앞 차례는 참고로만
+    snap = store.phase_snapshot(1)
+    [phase] = snap.phases                                                             # continue: 같은 묶음, 이름·요약 새로
+    assert (phase.name, phase.summary, phase.end_index) == ("주문 취소·환불", "취소와 환불 API 를 만들었다.", 2)
 
-    _answer(monkeypatch, (1, 99, "로그인", "로그인 수정"))
-    cli.main(["run", "로그인 버그", "-C", str(repo), "--no-worktree"])
-    _wait(lambda: _link(store, 3) is not None)
-    assert [b.name for b in store.bundles()] == ["주문 취소", "로그인"]
-    assert _link(store, 3).bundle_id == 2 and store.bundles()[1].summary == "로그인 요약"
+    _topic(monkeypatch, _new("로그인 버그 수정", "로그인 고침"))
+    cli.main(["continue", "1", "로그인 버그 고쳐줘"])
+    _wait(lambda: _classified(store, 1) == 3)
+    _topic(monkeypatch, _new("주문 취소·환불", "취소 다시 손봄"))                            # 예전 일로 돌아와도 새 묶음
+    cli.main(["continue", "1", "취소 API 하나 더"])
+    _wait(lambda: _classified(store, 1) == 4)
+    assert _phases(store, 1) == [(1, "주문 취소·환불", 1, 2), (2, "로그인 버그 수정", 3, 3), (3, "주문 취소·환불", 4, 4)]
+    first, _, third = store.phase_snapshot(1).phases
+    assert first.id != third.id                                                       # 같은 이름이어도 다른 묶음
+    assert _calls(env) == 4                                                           # 한 차례에 한 번
 
 
-def test_다른_프로젝트의_묶음은_보여_주지도_않고_넣지도_않는다(env, repo, tmp_path, monkeypatch):
-    other = tmp_path / "other"
-    other.mkdir()
+def test_다른_채팅의_차례와는_섞이지_않는다(env, repo, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_TOPIC_ARGS", str(env / "topic.jsonl"))
     cli.main(["run", "주문 취소 API 추가", "-C", str(repo), "--no-worktree"])
     store = _store()
-    _wait(lambda: _link(store, 1) is not None)
-
-    monkeypatch.setenv("FAKE_CLAUDE_TOPIC_ARGS", str(env / "topic.jsonl"))
-    _answer(monkeypatch, (1, 1, "배포 설정", "배포 수정"))
-    cli.main(["run", "배포 설정", "-C", str(other), "--no-worktree"])
-    _wait(lambda: _link(store, 2) is not None)
-
+    _wait(lambda: _classified(store, 1) == 1)
+    _topic(monkeypatch, _new("주문 취소"))
+    cli.main(["run", "주문 취소 API 추가", "-C", str(repo), "--no-worktree"])         # 같은 레포·같은 요청
+    _wait(lambda: _classified(store, 2) == 1)
     asked = _asked(env)
-    assert '"bundle": 1,' not in asked and "(없음: 새 묶음을 만든다)" in asked
-    assert _link(store, 2).bundle_id == 2 and [b.repo for b in store.bundles()] == [str(repo), str(other)]
-    assert store.move_turns(2, [0], 1) is None                       # 손으로도 다른 프로젝트의 묶음에는 못 넣는다
-    assert _link(store, 2).bundle_id == 2
+    assert "(없음: 첫 차례라 new 다)" in asked and "채팅: #2" in asked                    # 다른 채팅의 묶음은 보여 주지 않는다
+    one, two = store.phase_snapshot(1).phases, store.phase_snapshot(2).phases
+    assert len(one) == len(two) == 1 and one[0].id != two[0].id
 
 
-def test_이어서_시키면_새_차례만_묻고_앞_차례는_참고로_주며_다른_일이면_다른_묶음이_된다(env, repo, monkeypatch):
-    cli.main(["run", "주문 취소 API 추가", "-C", str(repo), "--no-worktree"])
-    store = _store()
-    _wait(lambda: _link(store, 1) is not None)
-
-    monkeypatch.setenv("FAKE_CLAUDE_TOPIC_ARGS", str(env / "topic.jsonl"))
-    _answer(monkeypatch, (1, None, "로그인 버그 수정", "로그인 고침"))
-    assert cli.main(["continue", "1", "그리고 로그인 버그도 고쳐줘"]) == 0
-    turn = store.last_follow_up(1).id
-    _wait(lambda: _link(store, 1, turn) is not None)
-
-    asked = _asked(env)
-    assert "[1] 채팅 #1 · 2번째 요청" in asked and "[2]" not in asked                          # 새 차례만 묻는다
-    new_part, context = asked.split("# (참고) 이전 차례")
-    assert "그리고 로그인 버그도 고쳐줘" in new_part and "주문 취소 API 추가" not in new_part
-    assert '1번째 요청 → 묶음 1 "주문 취소"' in context and "취소 API 추가" in context          # 앞 차례는 참고로만
-    assert {b.name: b.id for b in store.bundles()} == {"주문 취소": 1, "로그인 버그 수정": 2}
-    assert (_link(store, 1).bundle_id, _link(store, 1, turn).bundle_id) == (1, 2)             # 한 채팅이 두 묶음에 걸친다
-    assert store.bundle(1).summary == "주문 취소 API 를 만들었다."                            # 묻지 않은 묶음의 요약은 그대로
-
-
-def test_대기_요청으로_한_실행에_차례가_둘_생기면_한_번에_둘_다_묻는다(env, repo, monkeypatch):
+def test_대기_요청으로_한_실행에_차례가_둘_생기면_한_차례씩_차례로_묻는다(env, repo, monkeypatch):
     store = _store()
     job = store.create_job(prompt="주문 취소 API 추가", repo=str(repo), workdir=str(repo), model=None)
-    assert store.queue_message(job.id, "환불도 같이 해줘")                     # 실행 중에 보낸 요청
+    assert store.queue_message(job.id, "환불도 같이 해줘")                             # 실행 중에 보낸 요청
+    assert store.queue_message(job.id, "")                                            # 빈 대기 요청은 차례가 아니다
     monkeypatch.setenv("FAKE_CLAUDE_TOPIC_ARGS", str(env / "topic.jsonl"))
-    _answer(monkeypatch, (1, None, "주문 취소 API", "취소 추가"), (2, None, "주문 취소 API", "환불 추가"))
+    _topic(monkeypatch, _new("주문 취소 API", "취소 추가"), _cont("환불 추가", "취소와 환불"))
 
     assert worker.run_job(config.load(), store, job.id) == 0
-    [asked] = [json.loads(line)["stdin"] for line in (env / "topic.jsonl").read_text().splitlines()]
-    assert "[1] 채팅 #1 · 1번째 요청" in asked and "[2] 채팅 #1 · 2번째 요청" in asked and "환불도 같이 해줘" in asked
+    assert _calls(env) == 2
+    first, second = _asked(env, 0), _asked(env, 1)
+    assert "turn_id=0 · 1번째 요청" in first and "환불도 같이 해줘" not in first
     turn = store.last_follow_up(job.id).id
-    [bundle] = store.bundles()                                                   # 같은 답 안의 같은 이름은 묶음 하나
-    assert {k: (v.bundle_id, v.line) for k, v in store.turn_links().items()} == {
-        (job.id, 0): (bundle.id, "취소 추가"), (job.id, turn): (bundle.id, "환불 추가"),
-    }
+    assert f"turn_id={turn} · 2번째 요청" in second and '"name": "주문 취소 API"' in second   # 앞 차례를 저장한 묶음이 문맥
+    snap = store.phase_snapshot(job.id)
+    assert _phases(store, job.id) == [(1, "주문 취소 API", 1, 2)] and snap.phases[0].summary == "취소와 환불"
+    assert {k: v.line for k, v in snap.notes.items()} == {0: "취소 추가", turn: "환불 추가"}
 
 
 def test_묶기가_실패해도_작업은_성공이고_나중에_topics_sort로_다시_묶는다(env, repo, monkeypatch, capsys):
@@ -1803,152 +1940,236 @@ def test_묶기가_실패해도_작업은_성공이고_나중에_topics_sort로_
     store = _store()
     log = config.load().job_dir(1) / "topic.log"
     _wait(log.is_file)
-    assert store.get_job(1).status == "succeeded" and _link(store, 1) is None
-    assert "topic boom" in log.read_text() and "주문 취소 API 추가" not in log.read_text()   # 요청 원문은 남기지 않는다
+    assert store.get_job(1).status == "succeeded" and _classified(store, 1) == 0
+    text = log.read_text()
+    assert "topic boom" in text and "(차례 1)" in text and "주문 취소 API 추가" not in text   # 요청 원문은 남기지 않는다
     assert not [e for e in store.events(1) if "묶" in e.message]      # 타임라인에는 남기지 않는다
+    assert topics.pending(store) == [topics.PendingJob(1, 1, 1)]
 
     capsys.readouterr()
     assert cli.main(["topics", "--sort"]) == 1                        # 아직 실패한다: 이유를 알린다
     assert "채팅 #1 차례 1 을(를) 묶지 못했습니다" in capsys.readouterr().err
 
-    monkeypatch.setenv("FAKE_CLAUDE_TOPIC", '설명을 붙인 답\n```json\n{"turns": [{"turn": 1, "bundle": null, "name": "주문 취소", '
-                       '"line": "한 줄"}], "summaries": [{"bundle": null, "name": "주문 취소", "summary": "요약"}]}\n```')
+    _topic(monkeypatch, '설명을 붙인 답\n```json\n{"turn_id": 0, "action": "new", "name": "주문 취소", '
+                        '"summary": "요약", "line": "한 줄"}\n```')
     assert cli.main(["topics", "--sort"]) == 0
     out = capsys.readouterr().out
-    assert _link(store, 1).bundle_id == 1                             # 설명이나 코드 울타리가 붙어 와도 읽는다
-    assert "■ 주문 취소  (myrepo · 차례 1 · 채팅 #1)" in out             # 혼자여도 묶음이다
-    assert "  요약: 요약" in out and "  ▌나 #1-1  " in out and "주문 취소 API 추가" in out
-    assert "      ◆ AI ✓  한 줄" in out and "◌" not in out
-
-    _answer(monkeypatch, (1, 1, "", "둘째"))
-    cli.main(["run", "주문 취소 버그", "-C", str(repo), "--no-worktree"])
-    _wait(lambda: _link(store, 2) is not None)
-    capsys.readouterr()
-    assert cli.main(["topics"]) == 0
-    out = capsys.readouterr().out
-    assert "■ 주문 취소  (myrepo · 차례 2 · 채팅 #2 #1)" in out
-    assert out.index("#2-1") < out.index("#1-1")                       # 최근 차례부터
-
-
-def test_topics_sort는_옛_채팅_단위_묶음을_차례로_나누고_호출_상한을_지킨다(env, repo, monkeypatch, capsys):
-    store = _store()
-    chats = []
-    for prompt in ("주문 취소 API", "결제 화면"):
-        job = store.create_job(prompt=prompt, repo=str(repo), workdir=str(repo), model=None).id
-        store.add_event(job, "팀장", "result", f"{prompt} 완료")
-        store.finish_job(job, "succeeded")
-        assert store.requeue_job(job, f"{prompt} 와 상관없는 로그 정리")
-        store.add_event(job, "팀장", "result", "로그 정리 완료")
-        store.finish_job(job, "succeeded")
-        chats.append((job, store.last_follow_up(job).id))
-    old = _old_topic(store, chats[0][0], "옛 묶음", line="옛 한 줄")       # 옛 버전이 채팅 통째로 묶었다
-    _old_topic(store, chats[1][0], topic_id=old)
-    assert [(p.job_id, p.turns, p.calls) for p in topics.pending(store)] == [(chats[0][0], 2, 1), (chats[1][0], 2, 1)]
-    legacy = _link(store, chats[0][0])
-    assert legacy.source == "legacy"
-
-    monkeypatch.setenv("FAKE_CLAUDE_TOPIC_ARGS", str(env / "topic.jsonl"))
-    _answer(monkeypatch, (1, legacy.bundle_id, "", "취소 API 만듦"), (2, None, "로그 정리", "로그 정리함"))
-    capsys.readouterr()
-    assert cli.main(["topics", "--sort", "--max-calls", "1"]) == 0
-    out = capsys.readouterr().out
-    assert len((env / "topic.jsonl").read_text().splitlines()) == 1
-    assert "차례 2개가 남아 채팅 1개는 다음에 묶습니다" in out
-    asked = _asked(env)
-    assert f'"bundle": {legacy.bundle_id},' in asked and "[2] 채팅 #1 · 2번째 요청" in asked   # 옛 묶음도 후보로 준다
-    first, second = chats[0]
-    assert (_link(store, first, 0).source, _link(store, first, 0).bundle_id) == ("model", legacy.bundle_id)
-    assert store.bundle(_link(store, first, second).bundle_id).name == "로그 정리"
-    assert [p.job_id for p in topics.pending(store)] == [chats[1][0]]
-
-    _answer(monkeypatch, (1, None, "결제 화면", "결제 화면 만듦"), (2, _link(store, first, second).bundle_id, "", "로그 정리함"))
-    assert cli.main(["topics", "--sort"]) == 0
+    assert _phases(store, 1) == [(1, "주문 취소", 1, 1)]                 # 설명이나 코드 울타리가 붙어 와도 읽는다
+    assert "━━ 채팅 #1  myrepo · 묶음 1개 · 주문 취소 API 추가" in out
+    assert "■ 1. 주문 취소  · 차례 1" in out and "  요약: 요약" in out
+    assert "  ▌나 #1-1  " in out and "      ◆ AI ✓  한 줄" in out and "◌" not in out
     assert topics.pending(store) == []
-    names = {b.name for b in store.bundles()}
-    assert names == {"옛 묶음", "로그 정리", "결제 화면"}                        # 옛 묶음에는 #1 의 첫 차례가 남았다
-    assert store.bundle_counts()[_link(store, first, second).bundle_id] == (2, 2)   # 두 채팅의 같은 일이 모였다
-    assert _old_names(store) == ["옛 묶음"]                                       # 옛 표는 그대로다
 
 
-@pytest.mark.parametrize("turn_count", [8, 10])
-@pytest.mark.parametrize("legacy", [False, True])
-def test_topics_sort는_호출_상한에_닿은_채팅의_남은_차례를_알린다(env, monkeypatch, capsys, turn_count, legacy):
+def test_topics는_채팅마다_묶음과_차례를_시간순으로_보이고_앞_5차례만_all이면_모두(env, repo, monkeypatch, capsys):
     store = _store()
-    job_id = store.create_job(prompt="첫 요청", repo=str(env), workdir=str(env), model=None).id
-    store.finish_job(job_id, "succeeded")
-    for n in range(2, turn_count + 1):
-        assert store.requeue_job(job_id, f"후속 요청 {n}")
-        store.finish_job(job_id, "succeeded")
-    if legacy:
-        _old_topic(store, job_id, "옛 묶음")
+    old = _finished(store, repo, "옛 채팅")
+    job = _finished(store, repo, "첫 요청", *(f"{n}번째 요청\n둘째 줄" for n in range(2, 8)))
+    store._conn.execute("UPDATE events SET message = '' WHERE job_id = ? AND kind = 'result'", (job,))
+    store.add_event(job, "팀장", "result", "7번째 보고")
+    monkeypatch.setattr(topics, "_answer", _reply([_new("앞 일", "앞 일 함")] + [_cont(f"{n} 함") for n in range(2, 7)]
+                                                  + [_new("뒤 일", "뒤 일 함")]))
+    assert topics.classify_job(config.load(), store, job) and _phases(store, job) == [(1, "앞 일", 1, 6), (2, "뒤 일", 7, 7)]
+    assert store.requeue_job(job, "아직 하는 중")
+    store.queue_message(job, "대기 요청")
 
-    monkeypatch.setenv("FAKE_CLAUDE_TOPIC_ARGS", str(env / "topic.jsonl"))
-    _answer(monkeypatch, *((n, None, "새 묶음", f"요약 {n}") for n in range(1, 9)))
-    assert cli.main(["topics", "--sort", "--max-calls", "1"]) == 0
-    out, err = capsys.readouterr()
-    assert err == ""
-    assert len((env / "topic.jsonl").read_text().splitlines()) == 1
-    assert sum(link.source == "model" for link in store.turn_links([job_id]).values()) == 8
-
-    if turn_count == 8:
-        assert "다음에 묶습니다" not in out and topics.pending(store) == []
-    else:
-        assert "차례 2개가 남아 채팅 1개는 다음에 묶습니다" in out
-        last = _link(store, job_id, store.last_follow_up(job_id).id)
-        assert (last.source if last else None) == ("legacy" if legacy else None)
-        assert topics.pending(store) == [topics.PendingJob(job_id, 2, 1)]
-        _answer(monkeypatch, (1, None, "후속 묶음", "요약 9"), (2, None, "후속 묶음", "요약 10"))
-        assert cli.main(["topics", "--sort", "--max-calls", "1"]) == 0
-        assert "다음에 묶습니다" not in capsys.readouterr().out
-        assert topics.pending(store) == []
-    store.close()
-
-
-def test_topics는_묶음당_최근_5차례만_보이고_all이면_모두(env, repo, capsys):
-    store = _store()
-    job = store.create_job(prompt="첫 요청", repo=str(repo), workdir=str(repo), model=None).id
-    store.finish_job(job, "succeeded")
-    for n in range(2, 7):
-        assert store.requeue_job(job, f"{n}번째 요청\n둘째 줄")
-        store.add_event(job, "팀장", "result", f"{n}번째 보고")
-        store.finish_job(job, "succeeded")
-    found = [t for t in store.turn_links([job])]
-    assert found == []
-    ids = [0, *(e.id for e in store.events(job) if e.kind == "prompt")]
-    bundle = store.move_turns(job, ids, None, "긴 일")
     capsys.readouterr()
     assert cli.main(["topics"]) == 0
     out = capsys.readouterr().out
-    assert "■ 긴 일  (myrepo · 차례 6 · 채팅 #1)" in out and "#1-6" in out and "#1-1 " not in out
-    assert "  … 이전 차례 1개 (--all 로 모두)" in out and "6번째 요청 둘째 줄" in out
-    assert "      ◆ AI ✓  6번째 보고" in out
-    assert cli.main(["topics", "--all", "--full"]) == 0
+    mine, other = out.split("━━ 채팅 #1")
+    assert mine.startswith(f"━━ 채팅 #{job}  myrepo · 묶음 2개 · 첫 요청")                 # 최근 채팅이 먼저
+    assert "■ 1. 앞 일  · 차례 6" in mine and mine.index("■ 1. 앞 일") < mine.index("■ 2. 뒤 일")
+    assert mine.index("#2-1 ") < mine.index("#2-5 ") and "#2-6 " not in mine          # 묶음 안은 오래된 것부터 앞 5개
+    assert "  … 이후 차례 1개 (--all 로 모두)" in mine and "2번째 요청 둘째 줄" in mine
+    assert "◌ 묶기 전 (차례 1)" in mine and "아직 하는 중  (대기 중)" in mine and "⏳ 대기: 대기 요청" in mine
+    assert mine.index("■ 2. 뒤 일") < mine.index("◌ 묶기 전")                          # 미분류는 끝에
+    assert "◌ 묶기 전 (차례 1)" in other and "옛 채팅" in other                          # 아직 안 묶은 채팅도 보인다
+    assert cli.main(["topics", "--all", "--full", "--job", str(job)]) == 0
     out = capsys.readouterr().out
-    assert "#1-1 " in out and "이전 차례" not in out and "  ▌둘째 줄" in out
-    assert "◆ AI ?  보고가 남지 않은 옛 차례" in out and bundle == store.bundles()[0].id
+    assert "#2-6 " in out and "이후 차례" not in out and "  ▌둘째 줄" in out and "채팅 #1" not in out
+    assert "◆ AI ✓  6 함" in out
 
 
-def test_사람이_옮긴_차례와_정한_이름은_다시_묶어도_바뀌지_않고_빈_묶음은_사라진다(env, repo, monkeypatch):
-    cli.main(["run", "주문 취소 API 추가", "-C", str(repo), "--no-worktree"])
+def test_topics_job은_없는_채팅이면_오류고_최근_100개_밖의_채팅도_묶는다(env, repo, monkeypatch, capsys):
     store = _store()
-    _wait(lambda: _link(store, 1) is not None)
+    target = _finished(store, repo, "오래된 채팅")
+    for n in range(100):
+        _finished(store, repo, f"채팅 {n}")
+    assert target not in [p.job_id for p in topics.pending(store)]                    # 기본 범위는 최근 100개
+    assert topics.pending(store, job_id=target) == [topics.PendingJob(target, 1, 1)]
+    calls = []
+    monkeypatch.setattr(topics, "_answer", _reply([_new("오래된 일")], calls))
 
-    moved = store.move_turns(1, [0], None, "결제")                   # 새 묶음으로 옮긴다
-    assert [b.name for b in store.bundles()] == ["결제"]               # 비게 된 '주문 취소'는 지워진다
-    assert _link(store, 1).line == "취소 API 추가" and _link(store, 1).manual   # 한 줄 요약은 그대로
+    assert cli.main(["topics", "--job", "9999", "--sort"]) == 2
+    assert "작업 #9999 을(를) 찾을 수 없습니다." in capsys.readouterr().err and calls == []
+    assert cli.main(["topics", "--job", str(target), "--sort"]) == 0
+    out = capsys.readouterr().out
+    assert [c[0] for c in calls] == [target] and _phases(store, target) == [(1, "오래된 일", 1, 1)]
+    assert f"━━ 채팅 #{target}" in out and out.count("━━") == 1
+    assert _classified(store, target + 1) == 0                                        # 다른 채팅은 묶지 않는다
+
+
+def test_topics_sort는_재질문까지_포함해_모델_호출을_제한하고_남은_차례를_알린다(env, repo, monkeypatch, capsys):
+    store = _store()
+    first = _finished(store, repo, "주문 취소", "환불")
+    second = _finished(store, repo, "로그 정리")
+    calls = []
+    monkeypatch.setattr(topics, "_answer", _reply(["JSON 없는 답", _new("주문 취소"), _cont("환불 함"), _new("로그 정리")], calls))
+    assert [(p.job_id, p.turns, p.calls) for p in topics.pending(store)] == [(first, 2, 2), (second, 1, 1)]
+
+    assert cli.main(["topics", "--sort", "--max-calls", "2"]) == 0                  # 답을 못 읽어 다시 물은 것도 센다
+    out, err = capsys.readouterr()
+    assert err == "" and len(calls) == 2 and _classified(store, first) == 1
+    assert "모델 호출 상한(2번)에 닿아 차례 2개가 남아 채팅 2개는 다음에 묶습니다" in out
+
+    assert cli.main(["topics", "--sort", "--max-calls", "5"]) == 0
+    assert "다음에 묶습니다" not in capsys.readouterr().out and len(calls) == 4
+    assert _phases(store, first) == [(1, "주문 취소", 1, 2)] and _classified(store, second) == 1
+    assert topics.pending(store) == []
+
+
+def test_응답이_틀리면_같은_차례를_최대_두_번까지_묻고_뒤_차례는_묶지_않는다(env, repo, monkeypatch, capsys):
+    store = _store()
+    job = _finished(store, repo, "주문 취소", "환불", "로그")
+    second = [e.id for e in store.events(job) if e.kind == "prompt"][0]
+    bad = [
+        {"action": "continue", "name": "x", "summary": "s", "line": "l"},             # 첫 차례 continue
+        lambda q, j: json.dumps({"turn_id": 999, "action": "new", "name": "x", "summary": "s", "line": "l"}),
+        lambda q, j: json.dumps({"turn_id": True, "action": "new", "name": "x", "summary": "s", "line": "l"}),
+        {"action": "merge", "name": "x", "summary": "s", "line": "l"},
+        {"action": "new", "name": "", "summary": "s", "line": "l"},
+        {"action": "new", "name": "x", "summary": "s"},
+        {"action": "new", "name": "x", "summary": 3, "line": "l"},
+    ]
+    for wrong in bad:
+        calls = []
+        monkeypatch.setattr(topics, "_answer", _reply([wrong], calls))
+        with pytest.raises(topics.TopicError) as info:
+            topics.classify_job(config.load(), store, job)
+        assert len(calls) == 2 and info.value.turns == (1,) and _classified(store, job) == 0
+
+    calls = []
+    monkeypatch.setattr(topics, "_answer", _reply([_new("주문 취소", "취소 함"), "깨진 {", "깨진 {", _cont()], calls))
+    with pytest.raises(topics.TopicError, match="JSON") as info:                       # 2번째 차례에서 두 번 다 틀렸다
+        topics.classify_job(config.load(), store, job)
+    assert info.value.turns == (2,) and len(calls) == 3
+    assert _classified(store, job) == 1                                               # 앞 차례는 남고 뒤는 미분류
+    assert topics.classify_job(config.load(), store, job) == {second: store.phase_snapshot(job).phases[0].id,
+                                                              store.last_follow_up(job).id: store.phase_snapshot(job).phases[0].id}
+    assert store.phase_snapshot(job).notes[0].line == "취소 함"                       # 다시 묶어도 앞 차례는 그대로
+
+
+def test_묶기는_시간_초과나_실행_실패면_다시_묻지_않는다(env, repo, monkeypatch):
+    store = _store()
+    job = _finished(store, repo)
+    calls = []
+    with monkeypatch.context() as m:
+        m.setattr(topics, "_answer", _reply([topics.TopicError("180초 안에 답이 오지 않았습니다")], calls))
+        with pytest.raises(topics.TopicError, match="180초"):
+            topics.classify_job(config.load(), store, job)
+    assert len(calls) == 1
 
     monkeypatch.setenv("FAKE_CLAUDE_TOPIC_ARGS", str(env / "topic.jsonl"))
-    _answer(monkeypatch, (1, moved, "AI 이름", "이어서 함"), summaries=[{"bundle": moved, "summary": "이어서 한 일까지."}])
-    cli.main(["continue", "1", "테스트도 추가"])
-    turn = store.last_follow_up(1).id
-    _wait(lambda: _link(store, 1, turn) is not None)
-    assert "[1] 채팅 #1 · 2번째 요청" in _asked(env)                    # 사람이 옮긴 차례는 다시 묻지 않는다
-    [bundle] = store.bundles()
-    assert (bundle.id, bundle.name, bundle.summary) == (moved, "결제", "이어서 한 일까지.")   # 이름은 그대로, 요약만
-    assert _link(store, 1).manual and _link(store, 1, turn).line == "이어서 함"
+    _topic(monkeypatch, "fail")                                                       # 0 이 아닌 종료 코드
+    with pytest.raises(topics.TopicError, match="topic boom"):
+        topics.classify_job(config.load(), store, job)
+    assert _calls(env) == 1 and _classified(store, job) == 0
+    (env / "topic.jsonl").unlink()                                                    # 답 목록은 기록 줄 수로 센다
+    _topic(monkeypatch, "JSON 이 아닌 답", _new("주문 취소"))                           # 답을 읽지 못했을 때만 한 번 더 묻는다
+    assert list(topics.classify_job(config.load(), store, job)) == [0] and _calls(env) == 2
 
-    assert cli.main(["rm", "1"]) == 0
-    assert store.bundles() == [] and store.turn_links() == {}
+
+def test_모델을_기다리는_사이_사람이_이름을_바꾸면_답을_버리고_사람_이름은_덮지_않는다(env, repo, monkeypatch):
+    store = _store()
+    job = _finished(store, repo, "주문 취소", "환불", "로그")
+    monkeypatch.setattr(topics, "_answer", _reply([_new("주문 취소")]))
+    topics.classify_job(config.load(), store, job, max_calls=1)
+    [phase] = store.phase_snapshot(job).phases
+
+    def rename_while_waiting(question, j):
+        snap = _store().phase_snapshot(job)
+        _store().rename_phase(job, phase.id, "사람 이름", expected_revision=snap.revision)   # TUI 에서 바꾼다
+        return _cont("모델 줄", "모델 요약", name="모델 이름")
+
+    monkeypatch.setattr(topics, "_answer", _reply([rename_while_waiting]))
+    with pytest.raises(topics.TopicError, match="답을 버렸습니다") as info:
+        topics.classify_job(config.load(), store, job)
+    assert info.value.turns == (2,) and _classified(store, job) == 1                  # 기다리던 답은 저장하지 않았다
+
+    monkeypatch.setattr(topics, "_answer", _reply([_cont("모델 줄", "모델 요약", name="모델 이름")]))
+    assert len(topics.classify_job(config.load(), store, job)) == 2
+    [phase] = store.phase_snapshot(job).phases
+    assert (phase.name, phase.manual_name, phase.summary, phase.end_index) == ("사람 이름", True, "모델 요약", 3)
+
+
+def test_묻는_사이_이어서_시키면_답을_버리고_새_실행이_끝난_뒤_묶는다(env, repo, monkeypatch):
+    store = _store()
+    job = _finished(store, repo)
+
+    def requeue(question, j):
+        assert _store().requeue_job(job, "그사이 보낸 요청")                             # 답을 기다리는 사이 이어서 시킨다
+        return _new("주문")
+
+    monkeypatch.setattr(topics, "_answer", _reply([requeue]))
+    with pytest.raises(topics.TopicError, match="답을 버렸습니다"):
+        topics.classify_job(config.load(), store, job)
+    assert _classified(store, job) == 0
+    monkeypatch.setattr(topics, "_answer", lambda *a: pytest.fail("실행 중인 채팅은 묻지 않는다"))
+    assert topics.classify_job(config.load(), store, job) == {} and topics.pending(store) == []
+
+
+def test_분류는_이벤트_조회_직후_끝난_후속_실행의_상태를_앞_차례에_붙이지_않는다(env, monkeypatch):
+    store = _store()
+    job = _finished(store, env, "첫 요청")
+    writer = _store()
+    turn_events = store.turn_events
+
+    def read_then_finish(job_id):
+        rows = turn_events(job_id)
+        if writer.get_job(job).status == "succeeded" and not writer.last_follow_up(job):
+            assert writer.requeue_job(job, "그사이 보낸 요청")
+            assert writer.finish_job(job, "failed")
+        return rows
+
+    asked = []
+
+    def reply(question, snapshot):
+        asked.append(question)
+        assert not store._conn.in_transaction
+        assert snapshot.status == "succeeded" and snapshot.asked_at is None
+        assert "1번째 요청 · 상태 완료" in question and "첫 요청 보고" in question
+        assert "그사이 보낸 요청" not in question
+        return _new("주문")
+
+    monkeypatch.setattr(store, "turn_events", read_then_finish)
+    monkeypatch.setattr(topics, "_answer", _reply([reply]))
+    with pytest.raises(topics.TopicError, match="답을 버렸습니다"):                    # 원본이 바뀐 것을 쓰기 전에 알아챈다
+        topics.classify_job(config.load(), store, job, max_calls=1)
+    assert len(asked) == 1 and _classified(store, job) == 0
+    writer.close()
+
+
+def test_모델을_기다리는_사이_채팅이_지워지면_조용히_끝내고_묶음을_만들지_않는다(env, repo, monkeypatch):
+    store = _store()
+    job = _finished(store, repo)
+
+    def delete(question, j):
+        assert _store().delete_job(job)
+        return _new("주문")
+
+    monkeypatch.setattr(topics, "_answer", _reply([delete]))
+    assert topics.classify_job(config.load(), store, job) == {}
+    assert store._conn.execute("SELECT COUNT(*) FROM chat_phases").fetchone()[0] == 0
+    assert topics.classify_job(config.load(), store, job) == {}                        # 없는 채팅도 오류가 아니다
+
+
+def test_실행_중인_차례는_묶지_않는다(env, repo, monkeypatch):
+    store = _store()
+    job = store.create_job(prompt="주문 취소", repo=str(repo), workdir=str(repo), model=None).id
+    monkeypatch.setattr(topics, "_answer", lambda *a: pytest.fail("실행 중인 차례를 물으면 안 된다"))
+    assert topics.classify_job(config.load(), store, job) == {}
+    store._conn.execute("UPDATE jobs SET status = 'running' WHERE id = ?", (job,))
+    assert topics.classify_job(config.load(), store, job) == {} and topics.pending(store) == []
 
 
 def test_묶기는_작업_결과를_기록한_뒤에_돈다(env, repo, monkeypatch):
@@ -1957,230 +2178,61 @@ def test_묶기는_작업_결과를_기록한_뒤에_돈다(env, repo, monkeypat
     assert cli.main(["run", "주문 취소 API 추가", "-C", str(repo), "--no-worktree"]) == 0
     store = _store()
     _wait((env / "topic.jsonl").is_file)                               # 모델에게 묻기 시작했다 (아직 답은 안 왔다)
-    job, link = store.get_job(1), _link(store, 1)
+    job = store.get_job(1)
     assert job.status == "succeeded" and job.result and job.finished_at   # 묶기가 도는 중에도 작업은 이미 끝났고 결과도 있다
-    assert link is None                                                # 묶기는 아직 끝나지 않았다 (답을 기다리는 중)
-    _wait(lambda: _link(store, 1) is not None)
+    assert _classified(store, 1) == 0                                  # 묶기는 아직 끝나지 않았다 (답을 기다리는 중)
+    _wait(lambda: _classified(store, 1) == 1)
 
 
-def _two_jobs(store, repo):
-    ids = [store.create_job(prompt=p, repo=str(repo), workdir=str(repo), model=None).id for p in ("주문 취소", "환불")]
-    for job in ids:
-        store.finish_job(job, "succeeded")
-    return ids
+def test_다른_채팅의_분류는_같은_잠금에_묶이지_않는다(env, repo, monkeypatch):
+    import fcntl
 
-
-def test_모델의_답을_기다리는_사이_사람이_옮긴_차례는_답이_와도_되돌리지_않는다(env, repo, monkeypatch):
     store = _store()
-    first, job = _two_jobs(store, repo)
-    target = store.move_turns(first, [0], None, "결제")
-    asked = []
-
-    def ask(cfg, question, j, *, budget):
-        asked.append(j.id)
-        assert _store().move_turns(job, [0], target) == target          # 답을 기다리는 사이 TUI 에서 옮긴다
-        return {"turns": [{"turn": 1, "bundle": None, "name": "AI 묶음", "line": "AI 한 줄"}],
-                "summaries": [{"bundle": None, "name": "AI 묶음", "summary": "AI 가 쓴 요약"}]}
-
-    monkeypatch.setattr(topics, "_ask", ask)
-    assert topics.classify_job(config.load(), store, job) == {0: target}
-    assert asked == [job]
-    link = _link(store, job)
-    assert (link.bundle_id, link.manual, link.line) == (target, True, "AI 한 줄")   # 옮긴 묶음·표시는 그대로, 한 줄만 새로
-    assert [(b.name, b.summary) for b in store.bundles()] == [("결제", "")]           # 빈 'AI 묶음'이 남지 않고 요약도 안 덮는다
+    a, b = _finished(store, repo, "가"), _finished(store, repo, "나")
+    path = topics.lock_path(config.load(), a)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)                                # 채팅 a 를 다른 프로세스가 묶는 중
+        monkeypatch.setattr(topics, "_answer", _reply([_new("나 일")]))
+        assert list(topics.classify_job(config.load(), store, b)) == [0]   # b 는 기다리지 않는다
 
 
-def test_옛_묶음의_차례를_나누는_사이_사람이_옮겨도_옛_묶음으로_되돌리지_않는다(env, repo, monkeypatch):
+def test_작업을_지우면_묶음도_지운다(env, repo, monkeypatch):
+    cli.main(["run", "주문 취소 API 추가", "-C", str(repo), "--no-worktree"])
     store = _store()
-    first, job = _two_jobs(store, repo)
-    assert store.requeue_job(job, "환불 이어서")
-    store.finish_job(job, "succeeded")
-    second = store.last_follow_up(job).id
-    third = _two_jobs(store, repo)[0]
-    old = _old_topic(store, job, "환불", line="환불 처음")
-    _old_topic(store, third, topic_id=old)                             # 옛 묶음에는 다른 채팅도 남아 있다
-    target = store.move_turns(first, [0], None, "결제")
-    store.sync_legacy()
-    legacy = _link(store, job).bundle_id
-
-    def ask(cfg, question, j, *, budget):
-        assert _store().move_turns(job, [0], target) == target
-        return {"turns": [{"turn": 1, "bundle": legacy, "line": "환불 처음 다시"}, {"turn": 2, "bundle": legacy, "line": "환불 이어서"}],
-                "summaries": [{"bundle": legacy, "summary": "환불 요약"}]}
-
-    monkeypatch.setattr(topics, "_ask", ask)
-    assert topics.classify_job(config.load(), store, job, legacy=True) == {0: target, second: legacy}
-    link = _link(store, job)
-    assert (link.bundle_id, link.manual, link.line) == (target, True, "환불 처음 다시")
-    assert (_link(store, job, second).bundle_id, _link(store, job, second).source) == (legacy, "model")
-    assert _link(store, third).bundle_id == legacy
-    assert {b.name: b.summary for b in store.bundles()} == {"결제": "", "환불": "환불 요약"}
+    _wait(lambda: _classified(store, 1) == 1)
+    assert cli.main(["rm", "1"]) == 0
+    assert [store._conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in ("chat_phases", "phase_turn_notes", "chat_phase_state")] == [0, 0, 0]
 
 
-def test_묻는_사이_이어서_시킨_새_차례는_실행_중이라_묻지_않는다(env, repo, monkeypatch):
-    store = _store()
-    job = _two_jobs(store, repo)[0]
-    asked = []
-
-    def ask(cfg, question, j, *, budget):
-        asked.append(question)
-        assert _store().requeue_job(job, "그사이 보낸 요청")              # 답을 기다리는 사이 이어서 시킨다
-        return {"turns": [{"turn": 1, "bundle": None, "name": "주문", "line": "한 일"}],
-                "summaries": [{"bundle": None, "name": "주문", "summary": "요약"}]}
-
-    monkeypatch.setattr(topics, "_ask", ask)
-    assert list(topics.classify_job(config.load(), store, job)) == [0]
-    assert len(asked) == 1 and _link(store, job, store.last_follow_up(job).id) is None
-
-
-def test_분류는_이벤트_조회_직후_끝난_후속_실행의_상태를_앞_차례에_붙이지_않는다(env, monkeypatch):
-    store = _store()
-    job, _ = _two_jobs(store, env)
-    writer = _store()
-    store.add_event(job, "팀장", "result", "첫 보고")
-    turn_events = store.turn_events
-
-    def read_then_finish(job_id):
-        rows = turn_events(job_id)
-        assert writer.requeue_job(job, "그사이 보낸 요청")
-        assert writer.finish_job(job, "failed")
-        return rows
-
-    def reply(cfg, question, snapshot, cwd):
-        assert not store._conn.in_transaction
-        assert snapshot.status == "succeeded" and snapshot.asked_at is None
-        assert "1번째 요청 · 상태 완료" in question and "첫 보고" in question
-        assert "그사이 보낸 요청" not in question
-        return json.dumps({"turns": [{"turn": 1, "name": "주문", "line": "한 일"}],
-                           "summaries": [{"name": "주문", "summary": "요약"}]})
-
-    monkeypatch.setattr(store, "turn_events", read_then_finish)
-    monkeypatch.setattr(topics, "_answer", reply)
-    assert list(topics.classify_job(config.load(), store, job, max_calls=1)) == [0]
-    assert _link(store, job, store.last_follow_up(job).id) is None
-    writer.close()
-
-
-@pytest.mark.parametrize("max_calls", [1, 3])
-def test_topics_sort는_재질문까지_포함해_채팅_전체의_모델_호출을_제한한다(env, monkeypatch, capsys, max_calls):
-    store = _store()
-    first, second = _two_jobs(store, env)
-    third = store.create_job(prompt="로그 정리", repo=str(env), workdir=str(env), model=None).id
-    store.finish_job(third, "succeeded")
-    calls = []
-
-    def reply(cfg, question, job, cwd):
-        calls.append(job.id)
-        if len(calls) == 1:
-            return "JSON 없는 답"
-        return json.dumps({"turns": [{"turn": 1, "name": job.prompt, "line": "한 일"}],
-                           "summaries": [{"name": job.prompt, "summary": "요약"}]})
-
-    monkeypatch.setattr(topics, "_answer", reply)
-    result = cli.main(["topics", "--sort", "--max-calls", str(max_calls)])
-    out, err = capsys.readouterr()
-    if max_calls == 1:
-        assert result == 1 and calls == [first]
-        assert f"채팅 #{first} 차례 1 을(를) 묶지 못했습니다" in err
-        assert "차례 2개가 남아 채팅 2개는 다음에 묶습니다" in out and "■" not in out
-        assert not store.turn_links()
-    else:
-        assert result == 0 and calls == [first, first, second]
-        assert err == "" and "차례 1개가 남아 채팅 1개는 다음에 묶습니다" in out
-        assert set(store.turn_links()) == {(first, 0), (second, 0)}
-    assert _link(store, third) is None
-
-
-def test_topics_sort는_재질문의_summaries가_숫자여도_차례를_저장하고_다음_채팅을_묶는다(env, monkeypatch):
-    store = _store()
-    first, second = _two_jobs(store, env)
-    calls = []
-
-    def reply(cfg, question, job, cwd):
-        calls.append(job.id)
-        summaries = 42 if job.id == first else [{"name": job.prompt, "summary": "다음 채팅 요약"}]
-        return json.dumps({"turns": [{"turn": 1, "name": job.prompt, "line": "한 일"}], "summaries": summaries})
-
-    monkeypatch.setattr(topics, "_answer", reply)
-    assert cli.main(["topics", "--sort", "--max-calls", "3"]) == 0
-    assert calls == [first, first, second]
-    assert [(bundle.name, bundle.summary) for bundle in store.bundles()] == [("주문 취소", ""), ("환불", "다음 채팅 요약")]
-
-
-def test_모델을_기다리는_사이_마지막_채팅이_삭제된_묶음은_재사용하지_않는다(env, monkeypatch):
-    store = _store()
-    first, job = _two_jobs(store, env)
-    target = store.move_turns(first, [0], None, "이전 묶음")
-    writer = _store()
-
-    def reply(cfg, question, j, cwd):
-        assert f'"bundle": {target},' in question
-        writer._conn.execute("DELETE FROM jobs WHERE id = ?", (first,))  # 옛 버전은 차례 링크를 남긴다
-        return json.dumps({"turns": [{"turn": 1, "bundle": target, "name": "새 묶음", "line": "한 일"}],
-                           "summaries": [{"bundle": target, "summary": "새 요약"}]})
-
-    monkeypatch.setattr(topics, "_answer", reply)
-    got = topics.classify_job(config.load(), store, job)
-    [bundle] = store.bundles()
-    assert got == {0: bundle.id} and bundle.id != target
-    assert (bundle.name, bundle.summary) == ("새 묶음", "새 요약")
-    writer.close()
-
-
-def test_실행_중인_차례는_묶지_않는다(env, repo, monkeypatch):
-    store = _store()
-    job = store.create_job(prompt="주문 취소", repo=str(repo), workdir=str(repo), model=None).id
-    monkeypatch.setattr(topics, "_ask", lambda *a, **kw: pytest.fail("실행 중인 차례를 물으면 안 된다"))
-    assert topics.classify_job(config.load(), store, job) == {}
-    store._conn.execute("UPDATE jobs SET status = 'running' WHERE id = ?", (job,))
-    assert topics.classify_job(config.load(), store, job) == {} and topics.pending(store) == []
-
-
-def test_묶기는_시간_초과나_실행_실패면_다시_묻지_않고_답을_못_읽을_때만_한_번_더_묻는다(env, repo, monkeypatch):
-    store = _store()
-    job = store.create_job(prompt="주문 취소", repo=str(repo), workdir=str(repo), model=None)
-    calls = []
-
-    def timeout(*args):
-        calls.append("timeout")
-        raise topics.TopicError("180초 안에 답이 오지 않았습니다")
-
-    with monkeypatch.context() as m:
-        m.setattr(topics, "_answer", timeout)
-        with pytest.raises(topics.TopicError, match="180초"):
-            topics._ask(config.load(), "질문", job)
-    assert calls == ["timeout"]
-
-    monkeypatch.setenv("FAKE_CLAUDE_TOPIC_ARGS", str(env / "topic.jsonl"))
-    monkeypatch.setenv("FAKE_CLAUDE_TOPIC", "fail")                    # 0 이 아닌 종료 코드
-    with pytest.raises(topics.TopicError, match="topic boom"):
-        topics._ask(config.load(), "질문", job)
-    assert len((env / "topic.jsonl").read_text().splitlines()) == 1
-
-    monkeypatch.setenv("FAKE_CLAUDE_TOPIC", "JSON 이 아닌 답")           # 답을 읽지 못했을 때만 한 번 더 묻는다
-    with pytest.raises(topics.TopicError, match="JSON 이 없는"):
-        topics._ask(config.load(), "질문", job)
-    assert len((env / "topic.jsonl").read_text().splitlines()) == 3
-
-    monkeypatch.setenv("FAKE_CLAUDE_TOPIC", '{"turns": [{"turn": 1, "bundle": null, "name": "주문"}], "summaries": []}')
-    answer = topics._ask(config.load(), "질문", job)                     # 한 줄·요약이 빠지면 한 번 더 묻고, 그래도 빠지면 받는다
-    assert answer["turns"][0]["name"] == "주문" and len((env / "topic.jsonl").read_text().splitlines()) == 5
+def test_spawn_pending은_채팅_하나를_argv로_백그라운드에서_묶는다(env, monkeypatch):
+    monkeypatch.setattr(topics, "spawn_pending", _REAL_SPAWN_PENDING)
+    seen = []
+    monkeypatch.setattr(topics.subprocess, "Popen", lambda argv, **kw: seen.append((argv, kw)))
+    topics.spawn_pending(config.load(), job_id=7, max_calls=3)
+    [(argv, kw)] = seen
+    assert argv[1:] == ["-m", "coliday", "topics", "--job", "7", "--sort", "--max-calls", "3"]
+    assert kw["start_new_session"] and "shell" not in kw
 
 
 def test_Codex_팀장이면_묶기도_Codex로_하고_env_읽기를_막는다(env, repo, monkeypatch):
     monkeypatch.setenv("FAKE_CODEX_TOPIC_ARGS", str(env / "codex-topic.jsonl"))
     assert cli.main(["model", "lead", "codex:gpt-6.1-sol"]) == 0
-    cli.main(["run", "주문 취소 API 추가", "-C", str(repo), "--no-worktree"])
+    _topic(monkeypatch, _new("코덱스 묶음", "코덱스 줄"), _cont("이어서"), var="FAKE_CODEX_TOPIC")
     store = _store()
-    _wait(lambda: _link(store, 1) is not None)
+    job = store.create_job(prompt="주문 취소 API 추가", repo=str(repo), workdir=str(repo), model="codex:gpt-6.1-sol")
+    assert store.queue_message(job.id, "환불도")
+    assert worker.run_job(config.load(), store, job.id) == 0
 
-    [call] = [json.loads(line) for line in (env / "codex-topic.jsonl").read_text().splitlines()]
-    argv = call["argv"]
+    calls = [json.loads(line) for line in (env / "codex-topic.jsonl").read_text().splitlines()]
+    assert len(calls) == 2
+    argv = calls[0]["argv"]
     assert argv[:2] == ["exec", "--skip-git-repo-check"] and "--ephemeral" in argv
     assert argv[argv.index("-m") + 1] == "gpt-6.1-sol"
     profile = " ".join(argv)
     assert f'{repo.resolve()}/**/.env*"="none"' in profile and '"."="read"' in profile   # 읽기 전용, .env 는 못 읽는다
-    assert store.bundles()[0].name == "주문 취소"
+    assert _phases(store, job.id) == [(1, "코덱스 묶음", 1, 2)]
 
 
 def test_claude_팀장의_리뷰_호출은_훅이_세어_상한을_넘으면_막고_타임라인에_남긴다(env, repo, monkeypatch):

@@ -14,7 +14,7 @@ import pytest
 
 from coliday import cli, config, gitops, jobs, remote, worker
 from coliday.joblist import JobMeta
-from coliday.store import Store, TurnAnswer
+from coliday.store import Store
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SRC = Path(__file__).parents[1] / "src"
@@ -513,20 +513,7 @@ def test_get_jobs는_여러_작업을_한_번에_읽고_없는_번호는_뺀다(
     assert set(store.get_jobs([a, other, 999])) == {a, other} and store.get_jobs([]) == {}
 
 
-# ── 차례 단위 자동 묶음 (bundles·turn_bundles) ─────────────────────────────────────
-
-def _follow(store: Store, job_id: int, prompt: str, report: str = "보고") -> int:
-    """끝난 작업에 이어서 시킨 차례 하나를 만든다. 그 차례 id (FOLLOW_UP 이벤트 id)."""
-    assert store.requeue_job(job_id, prompt)
-    turn_id = store.last_follow_up(job_id).id
-    store.add_event(job_id, "팀장", "result", report)
-    store.finish_job(job_id, "succeeded")
-    return turn_id
-
-
-def _links(store: Store) -> dict[tuple[int, int], tuple[int, str, bool, str]]:
-    return {k: (v.bundle_id, v.source, v.manual, v.line) for k, v in store.turn_links().items()}
-
+# ── 옛 묶음 표와 새 시간순 묶음 표 (자세한 계약은 test_phases.py) ─────────────────────────────
 
 def _columns(s: Store, table: str) -> list[tuple]:
     return [tuple(r) for r in s._conn.execute(f"PRAGMA table_info({table})")]
@@ -542,204 +529,12 @@ def test_옛_자동_묶음_DB를_열면_새_표만_더하고_옛_표는_그대�
     before.close()
 
     s = Store(path)
-    assert {"bundles", "turn_bundles"} <= _tables(s)
+    assert {"bundles", "turn_bundles", "chat_phases", "phase_turn_notes", "chat_phase_state"} <= _tables(s)
     assert {t: _columns(s, t) for t in old} == old
+    assert "trg_jobs_delete_phases" in {r[0] for r in s._conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+    assert s._conn.execute("PRAGMA user_version").fetchone()[0] == 0          # 옛 버전을 막지 않는다
     s.close()
     Store(path).close()                                       # 여러 번 열어도 된다
-
-
-def test_sync_legacy는_차례_하나면_model_여럿이면_legacy_사람이_옮긴_채팅은_manual로_옮긴다(store):
-    one = _job(store)
-    many = _job(store)
-    second = _follow(store, many, "환불도")
-    moved = _job(store)
-    topic = _old_topic(store, one, "주문 취소", line="취소 한 일", summary="옛 요약")
-    _old_topic(store, many, topic_id=topic, line="환불 한 일")
-    mine = _old_topic(store, moved, "내 묶음", line="", manual=True)
-
-    assert store.sync_legacy() == 3
-    bundles = {b.name: b for b in store.bundles()}
-    assert set(bundles) == {"주문 취소", "내 묶음"} and bundles["주문 취소"].summary == "옛 요약"
-    assert bundles["내 묶음"].manual_name and not bundles["주문 취소"].manual_name
-    first = bundles["주문 취소"].id
-    assert _links(store) == {
-        (one, 0): (first, "model", False, "취소 한 일"),
-        (many, 0): (first, "legacy", False, ""),
-        (many, second): (first, "legacy", False, "환불 한 일"),       # line 은 마지막 차례에만
-        (moved, 0): (bundles["내 묶음"].id, "manual", True, ""),
-    }
-    snapshot = (_links(store), store.bundles())
-    assert store.sync_legacy() == 0 and (_links(store), store.bundles()) == snapshot   # 두 번 불러도 같다
-    # 옛 표는 읽기만 했다
-    assert _old_rows(store)[1] == [(one, topic, 0, "취소 한 일"), (many, topic, 0, "환불 한 일"), (moved, mine, 1, "")]
-
-
-def test_sync_legacy_뒤에_옛_표가_바뀌거나_지워져도_옮긴_묶음은_그대로다(store):
-    a, b = _job(store), _job(store)
-    topic = _old_topic(store, a, "주문")
-    store.sync_legacy()
-    snapshot = (_links(store), store.bundles())
-
-    _old_topic(store, a, "옛 worker 가 다시 묶음")                  # 이미 옮긴 채팅의 옛 분류가 바뀌어도 무시한다
-    store._conn.execute("DELETE FROM job_topics")                 # 옛 코드의 _drop_empty_topics 흉내
-    store._conn.execute("DELETE FROM topics WHERE id NOT IN (SELECT topic_id FROM job_topics)")
-    assert store.sync_legacy() == 0 and (_links(store), store.bundles()) == snapshot
-
-    _old_topic(store, b, "새 옛 묶음")                              # 아직 차례 줄이 없는 채팅은 옮긴다
-    assert store.sync_legacy() == 1
-    assert [x.name for x in store.bundles()] == ["주문", "새 옛 묶음"] and topic not in {r[0] for r in _old_rows(store)[0]}
-
-
-def test_sync_legacy는_실행_중인_차례를_옮기지_않고_같은_옛_묶음은_한_번만_만든다(store):
-    a, b = _job(store), _job(store)
-    topic = _old_topic(store, a, "주문")
-    _old_topic(store, b, topic_id=topic)
-    assert store.requeue_job(b, "이어서")                         # b 의 둘째 차례는 실행 대기 중
-    assert store.sync_legacy() == 2
-    [bundle] = store.bundles()
-    assert _links(store) == {(a, 0): (bundle.id, "model", False, ""), (b, 0): (bundle.id, "model", False, "")}
-    assert store.turn_backlog([a, b]) == {b: 1}                  # 둘째 차례는 아직 안 묶였다
-
-
-def test_assign_turns는_같은_이름을_하나로_만들고_다른_레포_번호면_이름으로_새로_만든다(store):
-    a = _job(store)
-    t2 = _follow(store, a, "둘째")
-    t3 = _follow(store, a, "셋째")
-    other = store.create_job(prompt="q", repo="/other", workdir="/other", model=None).id
-    foreign = store.assign_turns(other, [TurnAnswer(0, None, "남의 묶음")], expect={0: None})[0]
-
-    got = store.assign_turns(
-        a,
-        [TurnAnswer(0, None, "결제", "첫 일"), TurnAnswer(t2, None, " 결제 ", "둘째 일"), TurnAnswer(t3, foreign, "", "x"),
-         TurnAnswer(999, None, "없는 차례")],
-        expect={0: None, t2: None, t3: None}, summaries={"결제": "결제 요약", foreign: "남의 요약 덮기"},
-    )
-    pay = got[0]
-    assert got == {0: pay, t2: pay}                                # 이름 없이 남의 묶음을 고른 차례는 묶지 않는다
-    assert [(b.name, b.summary) for b in store.bundles("/r")] == [("결제", "결제 요약")]
-    assert store.bundle(foreign).summary == ""                    # 넣지 않은 묶음의 요약은 쓰지 않는다
-
-    got = store.assign_turns(a, [TurnAnswer(t3, foreign, "로그인", "셋째 일")], expect={t3: None})
-    assert store.bundle(got[t3]).name == "로그인" and store.bundle(got[t3]).repo == "/r"
-    assert store.bundle_counts("/r") == {pay: (2, 1), got[t3]: (1, 1)}
-
-
-def test_assign_turns는_기다리는_사이_사람이_옮긴_차례와_manual_차례는_line만_고친다(store):
-    a, b = _job(store), _job(store)
-    t2 = _follow(store, a, "둘째")
-    first = store.assign_turns(a, [TurnAnswer(0, None, "주문", "처음"), TurnAnswer(t2, None, "주문")], expect={0: None, t2: None})[0]
-    human = store.move_turns(b, [0], None, "결제")
-    assert store.bundle(human).manual_name
-
-    before = store.turn_links()[(a, 0)].bundle_id
-    assert store.move_turns(a, [0], human) == human              # 모델의 답을 기다리는 사이 사람이 옮겼다
-    got = store.assign_turns(
-        a, [TurnAnswer(0, None, "AI 묶음", "AI 한 줄"), TurnAnswer(t2, first, "", "둘째 AI")],
-        expect={0: before, t2: first}, summaries={"AI 묶음": "AI 요약", first: "주문 요약"},
-    )
-    assert got == {0: human, t2: first}
-    link = store.turn_links()[(a, 0)]
-    assert (link.bundle_id, link.manual, link.source, link.line) == (human, True, "manual", "AI 한 줄")
-    assert [(x.name, x.summary) for x in store.bundles()] == [("주문", "주문 요약"), ("결제", "")]   # 'AI 묶음' 은 생기지 않았다
-
-    got = store.assign_turns(a, [TurnAnswer(0, first, "", "또")], expect={0: human})   # expect 가 맞아도 manual 은 그대로
-    assert got == {0: human} and store.turn_links()[(a, 0)].line == "또"
-
-
-def test_legacy_차례를_모두_나누면_빈_옛_묶음은_지워진다(store):
-    a = _job(store)
-    t2 = _follow(store, a, "둘째")
-    _old_topic(store, a, "옛 묶음")
-    store.sync_legacy()
-    [old] = store.bundles()
-    assert store.turn_backlog([a]) == {a: 2}
-    got = store.assign_turns(a, [TurnAnswer(0, None, "일 하나"), TurnAnswer(t2, None, "일 둘")], expect={0: old.id, t2: old.id})
-    assert old.id not in {x.id for x in store.bundles()} and len(set(got.values())) == 2
-    assert store.turn_backlog([a]) == {}
-
-
-def test_사람이_차례를_옮기고_이름을_바꾸면_모델이_되돌리지_않는다(store):
-    a = _job(store)
-    t2 = _follow(store, a, "둘째")
-    got = store.assign_turns(a, [TurnAnswer(0, None, "주문", "한 일")], expect={0: None})
-    assert store.move_turns(a, [t2, 12345], got[0]) == got[0]    # 없는 차례는 건너뛴다
-    assert store.turn_links()[(a, t2)].source == "manual" and store.turn_links()[(a, 0)].line == "한 일"
-    assert store.move_turns(a, [12345], got[0]) is None and store.move_turns(a, [0], None, "  ") is None
-    assert store.move_turns(999, [0], got[0]) is None
-    assert store.rename_bundle(got[0], "사람 이름") and store.bundle(got[0]).manual_name
-    assert store.update_bundle_summary(got[0], "요약") and store.bundle(got[0]).name == "사람 이름"
-    assert not store.rename_bundle(999, "x") and not store.rename_bundle(got[0], " ")
-
-
-def test_bundle_turns는_최근_차례부터_쪽으로_읽는다(store):
-    a, b = _job(store), _job(store)
-    t2 = _follow(store, a, "둘째")
-    bundle = store.assign_turns(a, [TurnAnswer(0, None, "주문"), TurnAnswer(t2, None, "주문")], expect={})[0]
-    store.move_turns(b, [0], bundle)
-    page = store.bundle_turns(bundle, 2)
-    assert [(x.job_id, x.turn_id) for x in page] == [(a, t2), (b, 0)]
-    assert [(x.job_id, x.turn_id) for x in store.bundle_turns(bundle, 2, before=page[-1])] == [(a, 0)]
-    assert store.bundle_counts() == {bundle: (3, 2)}
-    assert set(store.turn_links([b])) == {(b, 0)}
-
-
-def test_작업을_지우면_차례_줄과_빈_묶음도_같이_지우고_다른_채팅의_차례는_남는다(store):
-    a, b = _job(store), _job(store)
-    shared = store.assign_turns(a, [TurnAnswer(0, None, "함께")], expect={})[0]
-    store.move_turns(b, [0], shared)
-    alone = store.assign_turns(a, [TurnAnswer(_follow(store, a, "둘째"), None, "혼자")], expect={})
-    assert store.delete_job(a)
-    assert set(store.turn_links()) == {(b, 0)} and [x.id for x in store.bundles()] == [shared]
-    assert set(alone.values()) & {x.id for x in store.bundles()} == set()
-
-
-def test_이전_버전이_작업만_지워_남은_차례_줄은_보이지_않고_다음_쓰기에서_정리된다(store):
-    a, b = _job(store), _job(store)
-    bundle = store.assign_turns(a, [TurnAnswer(0, None, "주문")], expect={})[0]
-    store.move_turns(b, [0], bundle)
-    store._conn.execute("DELETE FROM jobs WHERE id = ?", (a,))     # turn_bundles 를 모르는 이전 버전의 삭제
-    assert set(store.turn_links()) == {(b, 0)} and store.bundle_counts() == {bundle: (1, 1)}
-    assert [x.job_id for x in store.bundle_turns(bundle, 10)] == [b]
-    store.move_turns(b, [0], bundle)
-    assert store._conn.execute("SELECT COUNT(*) FROM turn_bundles WHERE job_id = ?", (a,)).fetchone()[0] == 0
-
-
-def test_마지막_채팅이_삭제된_묶음은_후보에서_빠지고_수동으로도_선택할_수_없다(store):
-    a, b, c = _job(store), _job(store), _job(store)
-    kept = store.move_turns(a, [0], None, "남은 수동 묶음")
-    stale = store.move_turns(b, [0], None, "사라진 수동 묶음")
-    store._conn.execute("DELETE FROM jobs WHERE id = ?", (b,))
-
-    assert store.bundle(stale) is None
-    assert [bundle.id for bundle in store.bundles("/r")] == [kept]
-    assert [bundle.id for bundle in store.bundles("/r", recent=1)] == [kept]
-    assert store.move_turns(c, [0], stale) is None
-    assert store.assign_turns(c, [TurnAnswer(0, stale, "")], expect={0: None}) == {}
-    assert (c, 0) not in store.turn_links()
-    assert store.assign_turns(c, [TurnAnswer(0, kept, "")], expect={0: None}) == {0: kept}
-    assert store.bundle(kept).manual_name
-
-
-def test_assign_turns는_같은_배치에서_앞_차례가_떠난_기존_묶음에_뒤_차례를_넣는다(store):
-    job = _job(store)
-    second = _follow(store, job, "둘째")
-    old = store.assign_turns(job, [TurnAnswer(0, None, "기존 묶음")], expect={})[0]
-
-    got = store.assign_turns(
-        job, [TurnAnswer(0, None, "새 묶음"), TurnAnswer(second, old, "")], expect={0: old, second: None},
-    )
-
-    assert got[second] == old and got[0] != old
-    assert store.bundle_counts() == {old: (1, 1), got[0]: (1, 1)}
-
-
-def test_turn_backlog는_env_안내문만_있는_요청을_차례로_세지_않는다(store):
-    from coliday.guard import ALLOWED_NOTE
-
-    a = _job(store)
-    _follow(store, a, ALLOWED_NOTE)
-    _follow(store, a, f"{ALLOWED_NOTE}\n\n사람 글")
-    assert store.turn_backlog([a, 999]) == {a: 2}
 
 
 # ── 파생 작업 실행 ─────────────────────────────────────────────────────────
@@ -1043,3 +838,49 @@ def test_서버의_작업에서도_파생한다(env, server):
     assert child.workdir == f"{HOST}:{home}/.coliday/worktrees/app-2/sub" and child.branch == "coliday/2"
     assert (home / ".coliday" / "worktrees" / "app-2" / "sub" / "a.txt").read_text() == "부모가 고침\n"
     assert gitops.diff(child.workdir, child.base_commit) == ""
+
+
+# ── 화면 1초 갱신용 가벼운 질의 (전체 이벤트를 읽지 않는다) ─────────────────
+
+
+def test_has_event는_그_작업의_그_종류에서_글이_든_이벤트만_찾는다(tmp_path):
+    store = Store(tmp_path / "db.sqlite")
+    a = store.create_job(prompt="a", repo="/r", workdir="/r", model=None)
+    b = store.create_job(prompt="b", repo="/r", workdir="/r", model=None)
+    store.add_event(a.id, "팀장", "error", "에이전트가 .env 파일을 읽으려다 막혔습니다. 허용하세요")
+    store.add_event(b.id, "팀장", "text", ".env 파일을 읽으려다 막혔습니다")  # 종류가 다르다
+    store.add_event(b.id, "팀장", "error", "다른 오류 100%_")
+    assert store.has_event(a.id, "error", ".env 파일을 읽으려다 막혔습니다")
+    assert not store.has_event(b.id, "error", ".env 파일을 읽으려다 막혔습니다")
+    assert store.has_event(b.id, "error", "100%_")  # LIKE 와일드카드로 읽히지 않는다
+    assert not store.has_event(b.id, "error", "100%x")
+    assert not store.has_event(999, "error", "막혔습니다")
+    store.close()
+
+
+def test_data_version은_다른_연결이_쓸_때만_바뀌고_local_changes는_자기_쓰기를_센다(tmp_path):
+    path = tmp_path / "db.sqlite"
+    mine, other = Store(path), Store(path)
+    job = mine.create_job(prompt="a", repo="/r", workdir="/r", model=None)
+    version, changes = mine.data_version(), mine.local_changes()
+    assert mine.data_version() == version  # 읽기만 하면 그대로
+    mine.update_job(job.id, phase="내가 바꿈")
+    assert mine.data_version() == version and mine.local_changes() > changes
+    other.add_event(job.id, "팀장", "text", "다른 연결")
+    assert mine.data_version() != version
+    mine.close()
+    other.close()
+
+
+def test_events_between은_두_id_사이만_읽는다(tmp_path):
+    store = Store(tmp_path / "db.sqlite")
+    job = store.create_job(prompt="a", repo="/r", workdir="/r", model=None)
+    other = store.create_job(prompt="b", repo="/r", workdir="/r", model=None)
+    for i in range(5):
+        store.add_event(job.id, "팀장", "text", f"{i}")
+        store.add_event(other.id, "팀장", "text", f"남의 {i}")
+    ids = [e.id for e in store.events(job.id)]
+    assert [e.message for e in store.events_between(job.id, ids[0], ids[3])] == ["1", "2"]
+    assert [e.message for e in store.events_between(job.id, 0, ids[1])] == ["0"]
+    assert store.events_between(job.id, ids[2], ids[3]) == []
+    store.close()

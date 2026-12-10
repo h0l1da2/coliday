@@ -15,10 +15,12 @@ if "--ephemeral" in sys.argv:
     if os.environ.get("FAKE_CODEX_TOPIC_ARGS"):
         with open(os.environ["FAKE_CODEX_TOPIC_ARGS"], "a") as f:
             f.write(json.dumps({"argv": sys.argv[1:], "stdin": stdin, "cwd": os.getcwd()}, ensure_ascii=False) + "\n")
-    Path(sys.argv[sys.argv.index("-o") + 1]).write_text(
-        os.environ.get("FAKE_CODEX_TOPIC", '{"turns": [{"turn": 1, "bundle": null, "name": "주문 취소", "line": "한 줄"}], '
-                       '"summaries": [{"bundle": null, "name": "주문 취소", "summary": "요약"}]}')
-    )
+    from fake_topic import answer as topic_answer  # 같은 폴더 (답 고르는 규칙은 fake_topic.py)
+    answer = topic_answer("FAKE_CODEX_TOPIC", stdin, os.environ.get("FAKE_CODEX_TOPIC_ARGS"))
+    if answer is None:
+        sys.stderr.write("codex topic boom\n")
+        sys.exit(1)
+    Path(sys.argv[sys.argv.index("-o") + 1]).write_text(answer)
     sys.exit(0)
 record = os.environ.get("FAKE_CODEX_ARGS")
 if record:

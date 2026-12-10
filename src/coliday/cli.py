@@ -14,7 +14,7 @@ from pathlib import Path
 
 from coliday import config, gitops, jobs, lifeline, members, projects, remote, team, topics, turns, worker
 from coliday.jobs import STATUS_ICON, JobError
-from coliday.store import QUEUED, RESULT, EventRow, Job, Store
+from coliday.store import QUEUED, RESULT, EventRow, Job, PhaseError, Store
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -137,14 +137,15 @@ def _parser() -> argparse.ArgumentParser:
     envp.set_defaults(func=_cmd_env)
 
     tp = sub.add_parser(
-        "topics", help="자동 묶음(모델이 채팅의 차례를 일 단위로 묶은 것) 보기 (--sort: 아직 안 묶인 끝난 차례를 지금 묶기)",
+        "topics", help="채팅마다 시간순 묶음(모델이 연속된 차례를 단계로 나눈 것) 보기 (--sort: 아직 안 묶인 끝난 차례를 지금 묶기)",
     )
+    tp.add_argument("--job", type=int, metavar="ID", help="이 채팅만 보거나 묶는다 (최근 100개 밖의 채팅도 된다)")
     tp.add_argument(
         "--sort", action="store_true",
-        help="안 묶인 끝난 차례(옛 채팅 단위로 묶인 차례 포함)를 팀장 모델로 묶는다",
+        help="안 묶인 끝난 차례를 팀장 모델로 묶는다 (한 차례에 모델 호출 한 번, 답을 읽지 못하면 한 번 더)",
     )
     tp.add_argument("--max-calls", type=int, default=60, metavar="N", help="--sort 의 모델 호출 상한 (기본 60, 남은 것은 다음 실행)")
-    tp.add_argument("--all", action="store_true", help="묶음의 모든 차례를 보여 준다 (기본은 묶음당 최근 5차례)")
+    tp.add_argument("--all", action="store_true", help="묶음의 모든 차례를 보여 준다 (기본은 묶음당 앞 5차례)")
     tp.add_argument("--full", action="store_true", help="요청 전문을 보여 준다 (기본은 한 줄)")
     tp.set_defaults(func=_cmd_topics)
 
@@ -170,7 +171,19 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
+def _terminal_env(environ: dict[str, str] | None = None) -> None:
+    """textual 을 가져오기 전에 터미널 관련 스위치를 textual 설정으로 옮긴다 (textual 은 가져올 때 한 번 읽는다).
+
+    COLIDAY_KITTY_KEYS=0: kitty 키보드 프로토콜을 쓰지 않는다. 어떤 터미널과 입력기 조합에서 키가 두 번 들어오거나
+    빠지면 끈다 (Esc 가 조금 늦게 먹고 일부 조합 키 구분이 예전 방식으로 돌아간다).
+    """
+    env = os.environ if environ is None else environ
+    if env.get("COLIDAY_KITTY_KEYS", "").strip().lower() in ("0", "off", "false", "no"):
+        env["TEXTUAL_DISABLE_KITTY_KEY"] = "1"
+
+
 def _cmd_ui(cfg: config.Config) -> int:
+    _terminal_env()
     try:
         from coliday.tui import run_tui
     except ImportError:
@@ -377,46 +390,65 @@ def _cmd_ls(cfg: config.Config, store: Store, args: argparse.Namespace) -> int:
 
 
 def _cmd_topics(cfg: config.Config, store: Store, args: argparse.Namespace) -> int:
-    if args.sort and _sort_topics(cfg, store, args.max_calls):
-        return 1
-    rows = store.list_jobs(100)
+    if args.job is not None:
+        rows = [store.get_job(args.job)]  # 없는 작업이면 KeyError: main 이 알린다
+    else:
+        rows = store.list_jobs(100)
+    failed = _sort_topics(cfg, store, args.max_calls, args.job) if args.sort else 0
     if not rows:
         print("아직 작업이 없습니다.")
-        return 0
-    store.sync_legacy()
-    view = topics.cli_bundles(store, rows, per_bundle=None if args.all else 5)
-    for item in view.bundles:
-        chats = " ".join(f"#{i}" for i in item.job_ids)
-        print(f"■ {item.bundle.name}  ({remote.name(item.bundle.repo)} · 차례 {item.turn_count} · 채팅 {chats})")
-        if item.bundle.summary:
-            print(f"  요약: {item.bundle.summary}")
+        return 1 if failed else 0
+    per_phase = sys.maxsize if args.all else 5
+    for n, job in enumerate(rows):
+        try:
+            view = topics.panel_phases(store, job.id, per_phase=per_phase, max_phases=sys.maxsize)
+        except PhaseError as exc:
+            print(f"채팅 #{job.id} 의 묶음을 읽지 못했습니다: {exc}", file=sys.stderr)
+            failed += 1
+            continue
+        if n:
+            print()
+        _print_chat(job, view, full=args.full)
+    return 1 if failed else 0
+
+
+def _print_chat(job: Job, view: topics.PhaseList, *, full: bool) -> None:
+    """채팅 머리글과 그 채팅의 묶음 (시간순), 아직 안 묶인 차례, 대기 요청."""
+    count = f"묶음 {len(view.phases) + view.more}개"
+    print(f"━━ 채팅 #{job.id}  {remote.name(job.repo)} · {count} · {jobs.one_line(job.prompt, 40)}")
+    for item in view.phases:
+        phase = item.phase
+        mark = " (이름 직접 정함)" if phase.manual_name else ""
+        print(f"■ {phase.position}. {phase.name}  · 차례 {item.turn_count}{mark}")
+        print(f"  요약: {phase.summary}")
         for turn in item.turns:
-            _print_turn(turn, full=args.full)
+            _print_turn(turn, full=full)
         if item.hidden:
-            print(f"  … 이전 차례 {item.hidden}개 (--all 로 모두)")
+            print(f"  … 이후 차례 {item.hidden}개 (--all 로 모두)")
     if view.loose:
         print(f"◌ {topics.UNSORTED} (차례 {len(view.loose)})")
         for turn in view.loose:
-            _print_turn(turn, full=args.full)
-    return 0
+            _print_turn(turn, full=full)
+    for text in view.queued:
+        print(f"  ⏳ 대기: {turns.clip(text, 70)}")
 
 
-def _sort_topics(cfg: config.Config, store: Store, max_calls: int) -> int:
-    """안 묶인 차례를 묶는다. 묶지 못한 채팅 수 (이유는 stderr)."""
+def _sort_topics(cfg: config.Config, store: Store, max_calls: int, job_id: int | None = None) -> int:
+    """안 묶인 차례를 묶는다 (job_id 를 주면 그 채팅만). 묶지 못한 채팅 수 (이유는 stderr)."""
     failed: set[int] = set()
     budget = topics.CallBudget(max_calls)
-    for item in topics.pending(store):
+    for item in topics.pending(store, job_id=job_id):
         if not budget.available:
             break
         try:
-            topics.classify_job(cfg, store, item.job_id, legacy=True, max_calls=budget)
+            topics.classify_job(cfg, store, item.job_id, max_calls=budget)
         except topics.TopicError as exc:
             failed.add(item.job_id)
             which = ", ".join(map(str, exc.turns)) or "?"
             print(f"채팅 #{item.job_id} 차례 {which} 을(를) 묶지 못했습니다: {exc}", file=sys.stderr)
     if not budget.available:
         # 실패한 채팅은 위에서 실패 사유와 차례 번호를 이미 알렸다.
-        remaining = [item for item in topics.pending(store) if item.job_id not in failed]
+        remaining = [item for item in topics.pending(store, job_id=job_id) if item.job_id not in failed]
         if remaining:
             remaining_turns = sum(item.turns for item in remaining)
             print(
@@ -439,7 +471,7 @@ def _print_turn(view: topics.TurnView, *, full: bool) -> None:
         print(f"{head}  {turns.clip(turn.question, 70)}{state}")
     if turn.active:
         return
-    did = (view.link.line if view.link else "") or turns.clip(turn.report, 70) or "보고가 남지 않은 옛 차례"
+    did = (view.note.line if view.note else "") or turns.clip(turn.report, 70) or "보고가 남지 않은 옛 차례"
     print(f"      ◆ AI {topics.STATE_MARK.get(turn.state, '?')}  {did}")
 
 
@@ -490,7 +522,7 @@ def _cmd_env(cfg: config.Config, store: Store, args: argparse.Namespace) -> int:
 
 def _cmd_cancel(cfg: config.Config, store: Store, args: argparse.Namespace) -> int:
     job = store.get_job(args.id)
-    if jobs.cancel(store, job):
+    if jobs.cancel(store, job, cfg):
         print(f"작업 #{job.id} 취소했습니다.")
     else:
         print(f"작업 #{job.id} 은(는) 이미 종료됐습니다 ({store.get_job(job.id).status}).")
