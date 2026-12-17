@@ -1021,7 +1021,9 @@ def test_claude_팀장_아래_팀원을_codex로_바꾸면_codex를_돌리는_�
     assert sorted(runners) == ["coder", "reviewer", "verifier"]
     coder = runners["coder"].read_text()
     mode = shlex.quote('sandbox_mode="workspace-write"')
-    assert f'{codex} exec -C "$(pwd -P)" --skip-git-repo-check -c {mode} -c {roots} -o "$OUT" -' in coder
+    assert f'{codex} exec -C "$(pwd -P)" --json --skip-git-repo-check -c {mode} -c {roots} -o "$OUT" -' in coder
+    # 이어 실행도 같은 접근 범위 옵션을 쓴다 (resume 에는 -C 가 없다)
+    assert f'{codex} exec resume "$TID" --json --skip-git-repo-check -c {mode} -c {roots} -o "$OUT" -' in coder
     assert "너는 시니어 개발자다" in coder  # 역할 지침은 그대로 Codex 에 전달
     tasks = config.load().job_dir(1) / "codex-tasks"   # 명세는 파일로 써서 경로만 넘긴다 (heredoc 은 허용 규칙이 어긋난다)
     assert f"{shlex.quote(str(runners['coder']))} <1에서 쓴 파일의 경로>" in agents["coder"]["prompt"]
@@ -1084,6 +1086,166 @@ def test_역할_지침에_heredoc_표시가_있어도_실행_파일이_깨지지
     _, script = team.codex_runners(resolved)["qa"]
     assert "cat <<'COLIDAY_ROLE_PROMPT_'\n첫 줄\nCOLIDAY_ROLE_PROMPT\n끝 줄\nCOLIDAY_ROLE_PROMPT_\n" in script
     assert team.codex_runners({"이상한 이름/..": {"prompt": "p", "model": "codex"}})["이상한 이름/.."][0] == "1-_________"
+
+
+def _runner_file(env, role="coder", prompt="너는 시니어 개발자다", model="codex"):
+    _, script = team.codex_runners({role: {"prompt": prompt, "model": model}}, os.environ["COLIDAY_CODEX_BIN"])[role]
+    path = env / f"runner-{role}"
+    path.write_text(script)
+    path.chmod(0o755)
+    assert subprocess.run(["sh", "-n", str(path)]).returncode == 0       # POSIX sh 문법
+    return path
+
+
+def test_codex_실행_파일은_이전_세션을_이어서_새_명세만_보낸다(env, repo):
+    runner = _runner_file(env)
+    run = lambda *args, **kw: subprocess.run([str(runner), *map(str, args)], cwd=repo, capture_output=True, text=True,
+                                             env={**os.environ, **kw})
+    spec1, spec2 = repo / "spec1.md", repo / "spec2.md"
+    spec1.write_text("로그인 구현")
+    spec2.write_text("[P1] a.py:3 고쳐라")
+
+    first = run(spec1)
+    assert (first.returncode, first.stdout) == (0, "코덱스 팀원 보고\n")
+    assert (repo / "spec1.md.thread").read_text() == "t-1\n"           # 다음 --resume 이 이을 세션
+    assert "--json" in _codex_calls(env)[-1]["argv"] and not (repo / "spec1.md.lock").exists()
+
+    resumed = run("--resume", spec1, spec2)
+    assert (resumed.returncode, resumed.stdout) == (0, "코덱스 이어서 보고\n")
+    call = _codex_calls(env)[-1]
+    assert call["argv"][:3] == ["exec", "resume", "t-1"] and "-C" not in call["argv"] and "-o" in call["argv"]
+    assert call["argv"][-1] == "-" and 'sandbox_mode="workspace-write"' in call["argv"]
+    assert call["stdin"] == "[P1] a.py:3 고쳐라"                       # 지침과 이전 명세는 다시 보내지 않는다
+    assert Path(call["cwd"]).resolve() == repo.resolve()
+    assert (repo / "spec2.md.out").read_text() == "코덱스 이어서 보고\n" and (repo / "spec2.md.done").read_text() == "0\n"
+    assert (repo / "spec2.md.thread").read_text() == "t-1\n"            # 또 이어 갈 수 있다
+    assert not list(repo.glob("*.lock"))
+    waited = run("--wait", spec2)
+    assert (waited.returncode, waited.stdout) == (0, "코덱스 이어서 보고\n")
+
+    # 이전 세션 기록이 없으면 새로 실행하고, 지침 + 이전 명세 + 이번 명세를 넘긴다
+    orphan = repo / "orphan.md"
+    orphan.write_text("옛 명세")
+    (repo / "orphan.md.out").write_text("옛 답\n")
+    spec3 = repo / "spec3.md"
+    spec3.write_text("이어서 할 일")
+    fresh = run("--resume", orphan, spec3, FAKE_CODEX_THREAD="t-9")
+    call = _codex_calls(env)[-1]
+    assert fresh.returncode == 0 and call["argv"][:2] == ["exec", "-C"]
+    assert call["stdin"].startswith("너는 시니어 개발자다")
+    assert call["stdin"].endswith("\n# 이전 작업 명세\n옛 명세\n# 이전 답\n옛 답\n\n# 이어서 할 일\n이어서 할 일")
+    assert fresh.stdout.startswith("이전 세션을 잇지 못해 새로 시작함 (이전 세션 기록이 없음:")
+    assert fresh.stdout.endswith("\n\n코덱스 팀원 보고\n") and (repo / "spec3.md.out").read_text() == fresh.stdout
+    assert (repo / "spec3.md.thread").read_text() == "t-9\n"
+
+    # codex 가 세션을 찾지 못하면 (thread.started 없이 실패) 새로 실행한다
+    before = len(_codex_calls(env))
+    spec4 = repo / "spec4.md"
+    spec4.write_text("다시")
+    retried = run("--resume", spec2, spec4, FAKE_CODEX_RESUME_FAIL="1", FAKE_CODEX_THREAD="t-2")
+    calls = _codex_calls(env)[before:]
+    assert [c["argv"][1] for c in calls] == ["resume", "-C"]
+    assert retried.returncode == 0
+    assert retried.stdout.startswith("이전 세션을 잇지 못해 새로 시작함 (codex resume 실패: no rollout found for thread id t-1)")
+    assert "# 이전 작업 명세\n[P1] a.py:3 고쳐라" in calls[1]["stdin"] and "# 이어서 할 일\n다시" in calls[1]["stdin"]
+    assert (repo / "spec4.md.thread").read_text() == "t-2\n"
+
+
+def test_codex_실행_파일은_실행_중인_명세를_다시_실행하지_않는다(env, repo):
+    runner = _runner_file(env)
+    run = lambda *args: subprocess.run([str(runner), *map(str, args)], cwd=repo, capture_output=True, text=True)
+    spec1, spec2 = repo / "spec1.md", repo / "spec2.md"
+    spec1.write_text("a")
+    spec2.write_text("b")
+    alive = subprocess.Popen(["sleep", "30"])
+    try:
+        (repo / "spec1.md.lock").mkdir()
+        (repo / "spec1.md.lock" / "pid").write_text(f"{alive.pid}\n")
+        (repo / "spec1.md.out").write_text("실행 중인 쪽의 답\n")
+        busy = run(spec1)
+        assert busy.returncode == 16 and "이미 실행 중" in busy.stderr and "--wait" in busy.stderr
+        assert (repo / "spec1.md.out").read_text() == "실행 중인 쪽의 답\n" and not (repo / "spec1.md.done").exists()
+        assert (repo / "spec1.md.lock").is_dir()                       # 남의 잠금은 지우지 않는다
+
+        resumed = run("--resume", spec1, spec2)                         # 이전 실행이 끝나지 않았으면 잇지 않는다
+        assert resumed.returncode == 16 and "아직 끝나지 않았습니다" in resumed.stderr
+        assert (repo / "spec2.md.done").read_text() == "16\n" and "아직 끝나지 않았습니다" in (repo / "spec2.md.out").read_text()
+        assert not (repo / "spec2.md.lock").exists() and (repo / "spec1.md.lock").is_dir()
+        assert _codex_calls(env) == []
+    finally:
+        alive.kill()
+        alive.wait()
+
+    # 잠근 프로세스가 죽었으면 넘겨받아 실행한다
+    done = run(spec1)
+    assert (done.returncode, done.stdout) == (0, "코덱스 팀원 보고\n") and (repo / "spec1.md.done").read_text() == "0\n"
+    assert not (repo / "spec1.md.lock").exists() and len(_codex_calls(env)) == 1
+    assert not list(repo.glob("*.stale.*"))                           # 넘겨받은 옛 잠금은 치운다
+    (repo / "spec2.md.lock").mkdir()                                   # pid 파일이 없으면 점유 중으로 본다
+    assert run(spec2).returncode == 16
+
+
+def test_codex_실행_파일은_같은_파일을_다른_표기로_이어도_직전_기록을_지우지_않는다(env, repo):
+    runner = _runner_file(env)
+    spec = repo / "spec1.md"
+    spec.write_text("a")
+    assert subprocess.run([str(runner), str(spec)], cwd=repo, capture_output=True, text=True).returncode == 0
+    same = subprocess.run([str(runner), "--resume", str(spec), f"{repo}/./spec1.md"], cwd=repo, capture_output=True, text=True)
+    assert same.returncode == 2 and "같은 파일" in same.stderr
+    assert (repo / "spec1.md.thread").read_text() == "t-1\n" and (repo / "spec1.md.out").read_text() == "코덱스 팀원 보고\n"
+    assert (repo / "spec1.md.done").read_text() == "0\n" and len(_codex_calls(env)) == 1 and not list(repo.glob("*.lock"))
+
+    # 직전 명세가 아직 돌고 있어 거절되면 새 명세만 16 으로 표시하고 직전 기록은 그대로 둔다
+    spec2 = repo / "spec2.md"
+    spec2.write_text("b")
+    alive = subprocess.Popen(["sleep", "30"])
+    try:
+        (repo / "spec1.md.lock").mkdir()
+        (repo / "spec1.md.lock" / "pid").write_text(f"{alive.pid}\n")
+        busy = subprocess.run([str(runner), "--resume", str(spec), str(spec2)], cwd=repo, capture_output=True, text=True)
+        assert busy.returncode == 16 and (repo / "spec1.md.thread").read_text() == "t-1\n"
+    finally:
+        alive.kill()
+        alive.wait()
+
+
+def test_codex_실행_파일의_실패_보고에는_이벤트_JSON_대신_오류만_담는다(env, repo, monkeypatch):
+    runner = _runner_file(env)
+    spec = repo / "spec.md"
+    spec.write_text("x")
+    monkeypatch.setenv("FAKE_CODEX_EXIT", "3")
+    failed = subprocess.run([str(runner), str(spec)], cwd=repo, capture_output=True, text=True)
+    assert failed.returncode == 3 and failed.stdout == ""
+    for text in (failed.stderr, (repo / "spec.md.out").read_text()):
+        assert "codex 실행 실패 (종료 코드 3)" in text and "codex boom" in text and "codex stderr tail" in text
+        assert '{"type' not in text
+    assert (repo / "spec.md.done").read_text() == "3\n"
+    assert (repo / "spec.md.thread").read_text() == "t-1\n"           # 실패해도 시작된 세션은 이어 갈 수 있게 남긴다
+
+    # 이어서 일하다 실패하면 (세션은 찾았다) 새로 실행하지 않고 실패를 보고한다
+    spec2 = repo / "spec2.md"
+    spec2.write_text("y")
+    before = len(_codex_calls(env))
+    failed = subprocess.run([str(runner), "--resume", str(spec), str(spec2)], cwd=repo, capture_output=True, text=True)
+    assert failed.returncode == 3 and len(_codex_calls(env)) == before + 1
+    assert "새로 시작함" not in failed.stderr and "codex 실행 실패 (종료 코드 3)" in failed.stderr
+    usage = subprocess.run([str(runner), "--resume", str(spec)], cwd=repo, capture_output=True, text=True)
+    assert usage.returncode == 2 and "사용법" in usage.stderr
+
+
+def test_codex_이어_실행에도_env_차단_권한_프로필을_그대로_쓴다():
+    from coliday.guard import EnvGuard
+    resolved = {"coder": {"prompt": "p", "model": "codex:gpt-x"}}
+    for kwargs in ({"guard": EnvGuard(("/r",))}, {"network": True}):
+        _, script = team.codex_runners(resolved, "codex", "/art", **kwargs)["coder"]
+        (line,) = [ln for ln in script.splitlines() if 'exec resume "$TID"' in ln]
+        assert "default_permissions=" in line and "coliday" in line, kwargs
+        for bad in ("-s ", "-p ", "--profile", "--add-dir", "-C ", "sandbox_mode"):
+            assert bad not in line, (kwargs, bad)
+        (fresh,) = [ln for ln in script.splitlines() if "exec -C" in ln]
+        assert fresh.split("--skip-git-repo-check", 1)[1] == line.split("--skip-git-repo-check", 1)[1]  # 같은 옵션
+    _, script = team.codex_runners(resolved, "codex", "/art", guard=EnvGuard(("/r",)))["coder"]
+    assert "/r/**/.env*" in script
 
 
 def test_기본_codex_coder는_codex_래퍼다(env, repo, capsys):
@@ -1556,6 +1718,31 @@ def test_리뷰_반복_상한은_팀장_지시문을_고쳐_써도_늘_한_번�
         assert f"최대 {team.MAX_REVIEW_ROUNDS}차례" in lead and "남은 문제" in lead and "차단 문제 남음" in lead
         assert "검증 담당이 아직 돌고 있어도 기다리지 말고 바로 재작업을 맡긴다" in lead
         assert lead.count("## 실패한 작업 정리") == 1
+
+
+def test_재작업과_재리뷰는_하던_팀원에게_이어서_맡기라고_지시한다():
+    claude_only = {"coder": {"description": "구현"}, "reviewer": {"description": "리뷰", "model": "sonnet"}}
+    with_codex = {**claude_only, "codex-coder": {"description": "Codex 구현", "model": "codex:gpt-x"}}
+    for lead in (team.lead_prompt(3, None, with_codex), team.lead_prompt(3, None, with_codex, "한 줄짜리 지시문")):
+        assert "## 재작업·재리뷰는 하던 팀원에게" in lead and "SendMessage(to: agentId)" in lead
+        assert "바뀐 파일(git status --short, git diff 로 확인)은 다시 읽어라" in lead
+        assert "리뷰 담당에게 보내는 SendMessage 도 리뷰 횟수에 센다" in lead
+        assert "codex 명세: <경로>" in lead and "이어서: <그 경로>" in lead and "(codex-coder)" in lead
+    plain = team.lead_prompt(3, None, claude_only)
+    assert "SendMessage(to: agentId)" in plain and "codex 명세:" not in plain   # Codex 팀원이 없으면 그 안내는 뺀다
+
+    codex_lead = team.codex_lead_prompt(claude_only, "py -m coliday _agent /rpc", template="한 줄짜리 지시문")
+    assert "py -m coliday _agent /rpc <역할> --continue <이름표> <<'COLIDAY_TASK'" in codex_lead
+    assert "[팀원 세션: <이름표>]" in codex_lead and "새로 시작함" in codex_lead
+    assert "바뀐 파일(git status --short, git diff 로 확인)은 다시 읽어라" in codex_lead
+    # 가짜 codex 는 첫 번째 `<역할>` 줄을 맡기는 명령으로 쓴다: 새로 맡기는 줄이 먼저 나와야 한다
+    assert codex_lead.index("_agent /rpc <역할> <<'COLIDAY_TASK'") < codex_lead.index("--continue <이름표>")
+    assert "SendMessage" not in codex_lead
+
+    wrapper = team.claude_agents(with_codex, {"codex-coder": "/h/codex/1-codex-coder"}, "/h/tasks")["codex-coder"]["prompt"]
+    assert "/h/codex/1-codex-coder --resume <직전 명세> <새로 쓴 파일의 경로>" in wrapper
+    assert "codex 명세: <이번에 실행한 명세 파일의 경로>" in wrapper and "이어서: <경로>" in wrapper
+    assert "종료 코드가 16" in wrapper
 
 
 def test_보고에_적힌_경로_가운데_실제로_있는_것만_링크가_된다(tmp_path):
@@ -2252,6 +2439,27 @@ def test_claude_팀장의_리뷰_호출은_훅이_세어_상한을_넘으면_막
     assert cli.main(["continue", "1", "더"]) == 0
     assert [r["code"] for r in json.loads((env / "hooks.json").read_text())] == [0]
 
+
+def test_claude_팀장이_SendMessage로_리뷰_담당에게_이어_맡겨도_리뷰_횟수에_센다(env, repo, monkeypatch):
+    assert team.MAX_REVIEW_CALLS == 3     # Agent 1 + SendMessage 2 까지 허용, 4번째에 막는다
+    monkeypatch.setenv("FAKE_CLAUDE_DISPATCH", "reviewer,send:reviewer,send:reviewer,send:reviewer,coder,send:coder")
+    monkeypatch.setenv("FAKE_CLAUDE_HOOK_LOG", str(env / "hooks.json"))
+    assert cli.main(["run", "x", "-C", str(repo)]) == 0
+
+    results = json.loads((env / "hooks.json").read_text())
+    assert [(r["tool"], r["code"]) for r in results if r["role"] == "reviewer"] == [
+        ("Agent", 0), ("SendMessage", 0), ("SendMessage", 0), ("SendMessage", 2)]
+    assert "리뷰 반복 상한" in results[3]["stderr"]
+    assert [(r["tool"], r["code"]) for r in results if r["role"] == "coder"] == [("Agent", 0), ("SendMessage", 0)]
+    roles = json.loads((config.load().job_dir(1) / "agent-roles.json").read_text())["agents"]
+    assert set(roles.values()) == {"reviewer", "coder"}
+
+    # 보내지 못한 SendMessage 뒤 지시문대로 새 Agent 로 다시 맡기면 한 번만 센다 (이어서 시킨 요청은 새로 센다)
+    monkeypatch.setenv("FAKE_CLAUDE_DISPATCH", "reviewer,sendfail:reviewer,reviewer,send:reviewer,send:reviewer")
+    assert cli.main(["continue", "1", "더"]) == 0
+    results = json.loads((env / "hooks.json").read_text())
+    assert [(r["tool"], r["code"]) for r in results] == [
+        ("Agent", 0), ("SendMessage", 0), ("Agent", 0), ("SendMessage", 0), ("SendMessage", 2)]
 
 def test_codex_팀장의_리뷰_호출도_상한을_넘으면_막는다(env, repo, monkeypatch, capsys):
     limit = team.MAX_REVIEW_CALLS

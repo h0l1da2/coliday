@@ -30,7 +30,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_update(args)  # DB 는 쓰지 않는다
     if args.cmd == "_agent":
         # Codex 샌드박스 안에서 실행된다. DB 를 열면(쓰기) 막히므로 Store 를 만들기 전에 처리한다.
-        return members.request(Path(args.dir), args.role, sys.stdin.read())
+        return members.request(Path(args.dir), args.role, sys.stdin.read(), args.continue_tag)
     store = Store(cfg.db_path)
     try:
         code = args.func(cfg, store, args)
@@ -164,6 +164,7 @@ def _parser() -> argparse.ArgumentParser:
     agent = sub.add_parser("_agent")  # 내부용: Codex 팀장이 팀원에게 맡길 때 실행한다
     agent.add_argument("dir")
     agent.add_argument("role")
+    agent.add_argument("--continue", dest="continue_tag")
 
     w = sub.add_parser("_worker")  # 내부용: help 를 주지 않으면 목록에 나오지 않는다
     w.add_argument("id", type=int)

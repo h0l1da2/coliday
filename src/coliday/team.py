@@ -181,7 +181,37 @@ def lead_prompt(
         "- 독립 작업을 병렬로 맡겼으면 모든 팀원의 결과를 받은 뒤에만 팀장 턴을 끝낸다. "
         "백그라운드로 맡긴 작업도 결과를 받을 때까지 기다린다."
     )
-    return _render_lead(template, section, max_attempts, artifacts)
+    return _render_lead(template, section + "\n\n" + _continue_rule(agents), max_attempts, artifacts)
+
+
+# 이어서 맡긴 팀원은 이전 맥락을 기억하므로, 그사이 바뀐 파일을 옛 기억대로 다루지 않게 한다.
+_CONTINUE_NOTE = "그사이 다른 팀원이 파일을 고쳤을 수 있으니 바뀐 파일(git status --short, git diff 로 확인)은 다시 읽어라"
+
+
+def _continue_rule(agents: dict[str, dict]) -> str:
+    """Claude 팀장: 재작업·재리뷰를 새 팀원이 아니라 하던 팀원에게 SendMessage 로 맡기는 규칙."""
+    text = (
+        "## 재작업·재리뷰는 하던 팀원에게\n"
+        "- Agent 결과에 나오는 agentId 를 그 팀원의 역할·맡은 범위와 함께 기억한다.\n"
+        "- 리뷰 지적·검사 실패의 재작업은 그 부분을 처음 구현한 팀원에게 SendMessage(to: agentId)로 맡긴다. "
+        "재검증도 같은 검증 담당에게 맡긴다. 새 Agent 를 띄우지 않는다.\n"
+        "- 재리뷰는 이전 리뷰 담당에게 SendMessage 로 맡기고 \"지난번 지적한 항목의 해결 여부와 그 수정으로 생긴 회귀만\" 보게 한다. "
+        "리뷰 담당에게 보내는 SendMessage 도 리뷰 횟수에 센다.\n"
+        f"- 이어 맡기는 메시지에는 고칠 항목(심각도, 파일:라인)과 \"{_CONTINUE_NOTE}\" 를 넣는다.\n"
+        "- 실행 중인 팀원에게 보낸 메시지는 그 팀원의 다음 차례에 전달되니 완료 알림을 기다린다. 같은 메시지를 다시 보내지 않는다.\n"
+        "- SendMessage 가 실패하면(팀원을 찾지 못함 등) 새 Agent 를 띄우되, 명세에 이전 보고의 핵심"
+        "(관련 파일, 이미 고친 내용, 지적 사항과 파일:라인)을 넣는다."
+    )
+    # is_codex 와 같은 판정 (LEAD_PROMPT 가 모듈을 읽는 도중에 만들어져 아래에 정의된 is_codex 를 아직 쓸 수 없다)
+    codex = [name for name, spec in agents.items()
+             if isinstance(spec, dict) and isinstance(m := spec.get("model"), str) and (m == CODEX or m.startswith(CODEX + ":"))]
+    if codex:
+        text += (
+            f"\n- Codex 로 일하는 팀원({', '.join(codex)})은 보고 끝에 `codex 명세: <경로>` 를 적는다. "
+            "같은 팀원에게 SendMessage 로 이어 맡기면 이전 Codex 세션을 잇는다. "
+            "새 Agent 로 맡길 수밖에 없으면 명세 첫 줄에 `이어서: <그 경로>` 를 쓴다."
+        )
+    return text
 
 
 def _roles(agents: dict[str, dict]) -> str:
@@ -688,53 +718,151 @@ def codex_access(
     return ["-c", f'sandbox_mode="{sandbox}"', *roots]
 
 
+_RUNNER_SCRIPT = """\
+#!/bin/sh
+# coliday 가 만든 파일. 이 역할을 Codex CLI 로 실행한다: 작업 명세 파일(없으면 stdin)을 받아 Codex 의 답을 출력한다.
+#   <명세>                      새로 실행. 끝나면 <명세>.out(답·실패 내용), <명세>.done(종료 코드), <명세>.thread(Codex 세션 ID)를 남긴다.
+#   --wait <명세>               백그라운드로 넘어간 실행이 끝나기를 기다린다 (프로세스를 찾지 않고 .done 만 본다).
+#   --resume <직전 명세> <명세>  직전 명세를 실행한 Codex 세션을 이어서 새 명세만 보낸다. 잇지 못하면 새로 실행하고
+#                               답 맨 앞에 "이전 세션을 잇지 못해 새로 시작함" 을 적는다.
+# 같은 명세를 동시에 두 번 실행하거나, 실행 중인 명세를 이어서 실행하려 하면 종료 코드 16 으로 거절한다.
+# --wait 는 Bash 도구의 시간 제한(10분) 안에 돌아오도록 최대 COLIDAY_WAIT_SEC(기본 540)초만 기다린다.
+if [ "$1" = "--wait" ]; then
+  if [ -z "$2" ]; then echo "사용법: $0 --wait <작업 명세 파일>" >&2; exit 2; fi
+  waited=0; limit=${COLIDAY_WAIT_SEC:-540}
+  while [ ! -f "$2.done" ] && [ "$waited" -lt "$limit" ]; do sleep 5; waited=$((waited + 5)); done
+  if [ ! -f "$2.done" ]; then echo "아직 실행 중입니다. 같은 명령으로 다시 기다리세요: $0 --wait $2" >&2; exit 75; fi
+  cat "$2.out" 2>/dev/null; exit "$(cat "$2.done")"
+fi
+PREV=""
+if [ "$1" = "--resume" ]; then
+  if [ "$#" -ne 3 ]; then echo "사용법: $0 --resume <직전 작업 명세 파일> <새 작업 명세 파일>" >&2; exit 2; fi
+  PREV="$2"; shift 2
+fi
+if [ "$#" -gt 0 ] && [ ! -s "$1" ]; then echo "작업 명세 파일이 없거나 비어 있습니다: $1" >&2; exit 2; fi
+OUT=$(mktemp) && LOG=$(mktemp) && ERR=$(mktemp) || exit 1
+LOCK1=""; LOCK2=""
+cleanup() {
+  rm -f "$OUT" "$LOG" "$ERR"
+  if [ -n "$LOCK1" ]; then rm -rf "$LOCK1"; fi
+  if [ -n "$LOCK2" ]; then rm -rf "$LOCK2"; fi
+  :
+}
+trap cleanup EXIT
+trap 'exit 143' HUP INT TERM
+# 잠금 폴더: mkdir 이 성공한 쪽만 실행한다. 잠근 프로세스가 죽어 남은 폴더는 한 번 넘겨받는다 (pid 파일이 없으면 점유 중으로 본다).
+# 넘겨받기는 이름 바꾸기(mv, 원자적)에 성공한 쪽만 한다. 그사이 다른 쪽이 먼저 넘겨받아 새로 잠갔으면(pid 가 다르면) 되돌려 놓는다.
+take_lock() {
+  if mkdir "$1" 2>/dev/null; then echo "$$" > "$1/pid"; return 0; fi
+  if [ -f "$1/pid" ]; then
+    holder=$(cat "$1/pid" 2>/dev/null)
+    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+      stale="$1.stale.$$"
+      rm -rf "$stale"
+      if mv "$1" "$stale" 2>/dev/null; then
+        if [ "$(cat "$stale/pid" 2>/dev/null)" != "$holder" ]; then
+          mv "$stale" "$1" 2>/dev/null
+          return 1
+        fi
+        rm -rf "$stale"
+        if mkdir "$1" 2>/dev/null; then echo "$$" > "$1/pid"; return 0; fi
+      fi
+    fi
+  fi
+  return 1
+}
+if [ -n "$PREV" ] && [ "$1" -ef "$PREV" ]; then
+  echo "직전 명세와 새 명세가 같은 파일입니다. 이어서 할 일은 새 파일에 써서 넘기세요: $PREV" >&2; exit 2
+fi
+RES=/dev/null; DONE=""; TID=""; NOTE=""
+if [ "$#" -gt 0 ]; then
+  if take_lock "$1.lock"; then LOCK1="$1.lock"; else
+    echo "같은 명세가 이미 실행 중입니다. --wait 로 기다리세요: $0 --wait $1" >&2; exit 16
+  fi
+  RES="$1.out"; DONE="$1.done"
+fi
+finish() {
+  if [ -n "$DONE" ]; then echo "$1" > "$DONE"; fi
+  exit "$1"
+}
+busy() {
+  printf '%s\\n' "$1" | tee "$RES" >&2
+  finish 16
+}
+if [ -n "$PREV" ]; then
+  if take_lock "$PREV.lock"; then LOCK2="$PREV.lock"; else
+    busy "이전 명세로 이미 이어 실행 중이거나 이전 실행이 아직 끝나지 않았습니다: $PREV"
+  fi
+  if [ -s "$PREV.thread" ]; then TID=$(head -n 1 "$PREV.thread" | tr -cd 'A-Za-z0-9_-'); fi
+fi
+# 이번 명세의 지난 산출물은 잠금을 모두 잡은 뒤에 지운다 (직전 명세의 기록을 읽은 다음)
+if [ "$#" -gt 0 ]; then rm -f "$RES" "$DONE" "$1.thread"; fi
+code=0
+if [ -n "$TID" ]; then
+  cat "$1" | @RESUME@ > "$LOG" 2> "$ERR"
+  code=$?
+  # 세션을 찾지 못해 시작도 못 했을 때만 새로 실행한다. 이어서 일하다 실패했으면 그 실패를 그대로 보고한다.
+  if [ "$code" -ne 0 ] && ! grep -q 'thread.started' "$LOG"; then
+    NOTE="이전 세션을 잇지 못해 새로 시작함 (codex resume 실패: $(tail -n 1 "$ERR" | cut -c 1-200))"; TID=""
+  fi
+elif [ -n "$PREV" ]; then
+  NOTE="이전 세션을 잇지 못해 새로 시작함 (이전 세션 기록이 없음: $PREV.thread)"
+fi
+if [ -z "$TID" ]; then
+  {
+cat <<'@MARK@'
+@PROMPT@
+@MARK@
+  if [ -n "$PREV" ]; then
+    printf '\\n# 이전 작업 명세\\n'; cat "$PREV"
+    if [ -s "$PREV.out" ]; then printf '\\n# 이전 답\\n'; cat "$PREV.out"; fi
+    printf '\\n# 이어서 할 일\\n'; cat "$1"
+  else
+    printf '\\n# 작업 명세\\n'
+    if [ "$#" -gt 0 ]; then cat "$1"; else cat; fi
+  fi
+  } | @FRESH@ > "$LOG" 2> "$ERR"
+  code=$?
+fi
+# 다음 --resume 이 이을 세션 ID. 실패해도 세션이 시작됐으면 남기고, 래퍼가 .done 을 보기 전에 쓴다.
+NEWTID=$(grep -m 1 'thread.started' "$LOG" | sed -n 's/.*"thread_id" *: *"\\([A-Za-z0-9_-]*\\)".*/\\1/p')
+NEWTID=${NEWTID:-$TID}
+if [ -n "$DONE" ] && [ -n "$NEWTID" ]; then printf '%s\\n' "$NEWTID" > "$1.thread"; fi
+if [ "$code" -ne 0 ]; then
+  {
+    if [ -n "$NOTE" ]; then printf '%s\\n' "$NOTE"; fi
+    echo "codex 실행 실패 (종료 코드 $code)"
+    grep -e 'turn.failed' -e '"type" *: *"error"' "$LOG" | sed -n 's/.*"message" *: *"\\([^"]*\\)".*/\\1/p' | tail -n 5
+    tail -n 40 "$ERR"
+  } | tee "$RES" >&2
+else
+  { if [ -n "$NOTE" ]; then printf '%s\\n\\n' "$NOTE"; fi; cat "$OUT"; } | tee "$RES"
+fi
+finish "$code"
+"""
+
+
 def _codex_runner(
     spec: dict, sandbox: str, codex_bin: str, artifacts: str | None, local: bool, guard: EnvGuard | None = None,
     network: bool = False,
 ) -> str:
+    """Codex 실행 파일(POSIX sh). 새로 실행과 이어 실행(`codex exec resume`)에 같은 접근 범위 옵션을 쓴다.
+
+    접근 범위 옵션은 모두 `-c` 라 `exec resume` 에도 그대로 쓸 수 있다 (resume 에는 -C·-s·-p·--add-dir 가 없다).
+    이어 실행은 Codex 가 이미 역할 지침과 이전 대화를 알고 있으므로 새 명세만 보낸다.
+    """
     model = codex_model(spec["model"])
-    command = f'{shlex.quote(codex_bin)} exec -C "$(pwd -P)" --skip-git-repo-check'
-    command += "".join(f" {shlex.quote(part)}" for part in codex_access(sandbox, artifacts, local=local, guard=guard, network=network))
-    if model:
-        command += f" -m {shlex.quote(model)}"
-    command += ' -o "$OUT" -'
+    access = "".join(f" {shlex.quote(part)}" for part in codex_access(sandbox, artifacts, local=local, guard=guard, network=network))
+    model_opt = f" -m {shlex.quote(model)}" if model else ""
+    codex = shlex.quote(codex_bin)
+    fresh = f'{codex} exec -C "$(pwd -P)" --json --skip-git-repo-check{access}{model_opt} -o "$OUT" -'
+    resume = f'{codex} exec resume "$TID" --json --skip-git-repo-check{access}{model_opt} -o "$OUT" -'
     prompt = str(spec.get("prompt") or "").strip()
     mark = "COLIDAY_ROLE_PROMPT"
     while mark in prompt:  # 역할 지침에 같은 줄이 있어도 heredoc 이 중간에 끊기지 않게
         mark += "_"
-    return (
-        "#!/bin/sh\n"
-        "# coliday 가 만든 파일. 이 역할을 Codex CLI 로 실행한다: 작업 명세 파일(없으면 stdin)을 받아 Codex 의 답을 출력한다.\n"
-        # --wait <명세>: 백그라운드로 넘어간 실행이 끝나기를 기다린다 (프로세스를 찾지 않고 완료 표시 파일만 본다).
-        # Bash 도구의 시간 제한(10분) 안에 돌아오도록 최대 COLIDAY_WAIT_SEC(기본 540)초만 기다린다.
-        'if [ "$1" = "--wait" ]; then\n'
-        '  if [ -z "$2" ]; then echo "사용법: $0 --wait <작업 명세 파일>" >&2; exit 2; fi\n'
-        '  waited=0; limit=${COLIDAY_WAIT_SEC:-540}\n'
-        '  while [ ! -f "$2.done" ] && [ "$waited" -lt "$limit" ]; do sleep 5; waited=$((waited + 5)); done\n'
-        '  if [ ! -f "$2.done" ]; then echo "아직 실행 중입니다. 같은 명령으로 다시 기다리세요: $0 --wait $2" >&2; exit 75; fi\n'
-        '  cat "$2.out" 2>/dev/null; exit "$(cat "$2.done")"\n'
-        "fi\n"
-        'if [ "$#" -gt 0 ] && [ ! -s "$1" ]; then echo "작업 명세 파일이 없거나 비어 있습니다: $1" >&2; exit 2; fi\n'
-        'OUT=$(mktemp) && LOG=$(mktemp) || exit 1\n'
-        "trap 'rm -f \"$OUT\" \"$LOG\"' EXIT\n"
-        # 명세 파일로 불렀으면 끝날 때 <명세>.out(답·실패 내용)과 <명세>.done(종료 코드)을 남긴다.
-        # 명령이 백그라운드로 넘어가도 래퍼가 프로세스를 찾지 않고 이 파일로 끝났는지 안다.
-        'RES=/dev/null; DONE=""\n'
-        'if [ "$#" -gt 0 ]; then RES="$1.out"; DONE="$1.done"; rm -f "$RES" "$DONE"; fi\n'
-        "{\n"
-        f"cat <<'{mark}'\n{prompt}\n{mark}\n"
-        "printf '\\n# 작업 명세\\n'\n"
-        'if [ "$#" -gt 0 ]; then cat "$1"; else cat; fi\n'
-        f'}} | {command} > "$LOG" 2>&1\n'
-        "code=$?\n"
-        'if [ "$code" -ne 0 ]; then\n'
-        '  { echo "codex 실행 실패 (종료 코드 $code)"; tail -n 40 "$LOG"; } | tee "$RES" >&2\n'
-        "else\n"
-        '  tee "$RES" < "$OUT"\n'
-        "fi\n"
-        'if [ -n "$DONE" ]; then echo "$code" > "$DONE"; fi\n'
-        'exit "$code"\n'
-    )
+    script = _RUNNER_SCRIPT.replace("@RESUME@", resume).replace("@FRESH@", fresh).replace("@MARK@", mark)
+    return script.replace("@PROMPT@", prompt)  # 지침은 마지막에 넣는다: 지침 속 글자가 다른 자리로 바뀌지 않게
 
 
 def without_codex(resolved: dict[str, dict]) -> tuple[dict[str, dict], list[str]]:
@@ -807,6 +935,13 @@ def codex_lead_prompt(
         "종료 상태와 팀원 보고를 확인한다. 새 명령을 시작하지 않는다.\n"
         "- 팀원은 이 대화를 볼 수 없다. 명세에 필요한 맥락(목표, 관련 파일, 제약)을 모두 적는다.\n"
         "- 이 명령 말고 다른 방법으로 팀원을 흉내 내지 않는다.\n\n"
+        "### 재작업·재리뷰는 하던 팀원에게\n"
+        "- 팀원 보고 끝에 `[팀원 세션: <이름표>]` 가 붙는다. 재작업·재리뷰·재검증은 같은 팀원에게 이어서 맡긴다:\n\n"
+        f"{agent_command} <역할> --continue <이름표> <<'COLIDAY_TASK'\n"
+        "<이번에 할 일만: 지적 항목(심각도, 파일:라인)>\nCOLIDAY_TASK\n\n"
+        f"- 이어 맡기는 명세에는 \"{_CONTINUE_NOTE}\" 를 넣는다. "
+        "재리뷰는 지적한 항목의 해결 여부와 그 수정으로 생긴 회귀만 보게 한다.\n"
+        "- 보고 맨 앞에 \"새로 시작함\" 이 있으면 이전 맥락이 없는 실행이었다. 다음 이어 맡기기에도 보고 끝의 이름표를 쓴다.\n\n"
         f"### 팀원\n{_roles(resolved)}\n"
     )
     return _render_lead(template, how, max_attempts, artifacts)
@@ -816,6 +951,8 @@ def _codex_wrapper(spec: dict, runner: str, task_prefix: str) -> dict:
     """팀원에게 온 작업 명세를 그대로 Codex 실행 파일(`codex_runners`)에 넘기는 Claude 래퍼 정의."""
     prompt = (
         "너는 Codex CLI 를 실행해 주는 얇은 래퍼다. 맡은 일을 직접 하지 않는다 (파일을 고치거나 직접 조사해 답하지 않는다).\n"
+        "0. 받은 작업 명세의 첫 줄이 `이어서: <경로>` 이면 이전 Codex 세션을 잇는 일이다: 2단계에서 아래 --resume 명령을 쓰고 "
+        "<직전 명세> 자리에 그 경로를 쓴다.\n"
         f"1. Write 도구로 받은 작업 명세 전문을 고치지 말고 새 파일에 쓴다. 경로는 {task_prefix}-<임의의 숫자 6자리>.md 로 한다 "
         "(같은 역할이 동시에 불려도 겹치지 않게). Write 는 이 파일을 쓰는 데만 쓴다.\n"
         "2. 다음 명령을 실행한다. 다른 명령과 묶지 않고(&&, ;, |, 리다이렉션 금지) 이 명령 하나만 그대로 실행한다. "
@@ -824,14 +961,20 @@ def _codex_wrapper(spec: dict, runner: str, task_prefix: str) -> dict:
         "   명령이 백그라운드로 넘어갔으면 완료 알림을 기다리거나, 다음 명령으로 끝날 때까지 기다린다 "
         "(최대 9분. \"아직 실행 중\"이면 같은 명령을 다시 실행한다):\n"
         f"{runner_command(runner)} --wait <1에서 쓴 파일의 경로>\n"
+        "   이미 Codex 를 한 번 실행했고 팀장이 메시지(SendMessage)로 이어서 해 달라고 하면, 받은 내용을 1처럼 새 파일에 쓰고 "
+        "이전 Codex 세션을 이어서 실행한다 (<직전 명세>는 바로 전에 실행한 명세 파일의 경로):\n"
+        f"{runner_command(runner)} --resume <직전 명세> <새로 쓴 파일의 경로>\n"
+        "   종료 코드가 16 이면 그 명세(--resume 이면 직전 명세)가 아직 실행 중이다: 실행 중인 명세를 --wait 로 기다리고, "
+        "--resume 이었으면 기다린 뒤 같은 --resume 명령을 한 번 더 실행한다.\n"
         "   명령은 끝날 때 <1에서 쓴 파일의 경로>.done(종료 코드)과 .out(Codex 의 답)을 남긴다. "
         "pgrep·ps 로 프로세스를 찾거나 sleep 반복문으로 기다리지 않는다 "
         "(이 경로는 팀장과 그 반복문 자신의 명령줄에도 들어 있어 늘 찾아지므로 반복문이 끝나지 않는다).\n"
-        "   Bash 로는 이 실행 파일, `git status --short`, `git diff --stat`, `cat <경로>.done <경로>.out` 만 실행할 수 있다. "
+        "   Bash 로는 이 실행 파일(명세 실행, --wait, --resume), `git status --short`, `git diff --stat`, `cat <경로>.done <경로>.out` 만 실행할 수 있다. "
         "그 밖의 명령은 coliday 가 막는다.\n"
         "3. 끝나면 `git status --short`, `git diff --stat` 을 읽는다.\n"
         "4. 보고: 명령이 출력한 Codex 의 답을 빠짐없이 전하고, 변경 파일 목록과 Codex 가 보고한 검사 결과를 적는다 "
-        "(직접 확인하지 않은 것은 그렇게 표시). 명령이 실패했거나 실행이 거부됐으면 오류 메시지를 그대로 보고하고 대신 일하지 않는다."
+        "(직접 확인하지 않은 것은 그렇게 표시). 명령이 실패했거나 실행이 거부됐으면 오류 메시지를 그대로 보고하고 대신 일하지 않는다.\n"
+        "   보고 맨 끝 줄에는 반드시 `codex 명세: <이번에 실행한 명세 파일의 경로>` 를 적는다 (팀장이 이어 맡길 때 쓴다)."
     )
     return {"description": spec.get("description", ""), "prompt": prompt, "tools": ["Bash", "Read", "Write"], "model": "haiku"}
 
