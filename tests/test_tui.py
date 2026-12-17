@@ -18,6 +18,7 @@ from textual.widgets import DataTable, Input, Label, Markdown, Static, TextArea 
 
 from coliday import config, jobs, team, topics  # noqa: E402
 from coliday.store import PhaseConflict, PhaseDecision, RESULT, Store  # noqa: E402
+from coliday.textinput import MultiLineInput  # noqa: E402
 from coliday.tui import (  # noqa: E402
     AddProjectScreen, ConfirmScreen, ColidayApp, ModelScreen, NewJobScreen, RoleEditScreen, TeamScreen,
 )
@@ -103,7 +104,7 @@ def test_새_작업을_입력하면_실행되고_타임라인과_diff가_갱신�
         async with app.run_test(size=(160, 45)) as pilot:
             await pilot.press("ctrl+n")
             assert isinstance(app.screen, NewJobScreen)
-            app.screen.query_one("#prompt", Input).value = "주문 취소 API 추가"
+            app.screen.query_one("#prompt", MultiLineInput).value = "주문 취소 API 추가"
             await pilot.press("enter")
 
             await _until(pilot, lambda: store.list_jobs() and store.list_jobs()[0].is_terminal)
@@ -132,7 +133,7 @@ def test_git_저장소가_아닌_디렉토리로_시작하면_직접_작업할�
         app = ColidayApp(cfg, store, default_dir=str(plain))
         async with app.run_test(size=(160, 45)) as pilot:
             await pilot.press("ctrl+n")
-            app.screen.query_one("#prompt", Input).value = "x"
+            app.screen.query_one("#prompt", MultiLineInput).value = "x"
             await pilot.press("enter")
             await pilot.pause()
             assert isinstance(app.screen, ConfirmScreen) and store.list_jobs() == []   # 묻기 전에는 만들지 않는다
@@ -145,7 +146,7 @@ def test_git_저장소가_아닌_디렉토리로_시작하면_직접_작업할�
             await pilot.pause()
             assert store.list_jobs() == [] and len(app.screen_stack) == 1
 
-            chat = app.query_one("#chat", Input)                # 채팅 입력으로 시작해도 같다
+            chat = app.query_one("#chat", MultiLineInput)                # 채팅 입력으로 시작해도 같다
             chat.focus()
             chat.value = "배포 스크립트 고쳐줘"
             await pilot.press("enter")
@@ -223,7 +224,7 @@ def test_채팅_입력으로_끝난_작업에_이어서_시키면_같은_세션�
     async def scenario():
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(160, 45)) as pilot:
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             assert "새 작업" in chat.placeholder
             # 작업이 없을 때: 그냥 글자를 치면 채팅 입력으로 들어가고, Enter 로 새 작업이 시작된다
             assert app.focused is not chat
@@ -270,7 +271,7 @@ def test_실행중인_작업에_보낸_채팅은_대기했다가_끝나면_전�
     async def scenario():
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(160, 45)) as pilot:
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             await _until(pilot, lambda: store.get_job(1).status == "running")
             await _until(pilot, lambda: app.selected_id == 1)
             await _until(pilot, lambda: "끝난 뒤 이어서 전달됩니다" in chat.placeholder)
@@ -303,7 +304,7 @@ def test_채팅_입력_중에도_ctrl_단축키가_동작하고_대화_상자는
     async def scenario():
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(160, 45)) as pilot:
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             await _until(pilot, lambda: store.get_job(launched.job.id).status == "running")
             await _until(pilot, lambda: app.selected_id == launched.job.id)
             await _until(pilot, lambda: "실행 중" in chat.placeholder)
@@ -313,7 +314,7 @@ def test_채팅_입력_중에도_ctrl_단축키가_동작하고_대화_상자는
             assert isinstance(app.screen, NewJobScreen)
             await pilot.press("ctrl+n", "ctrl+t", "x")
             assert isinstance(app.screen, NewJobScreen) and len(app.screen_stack) == 2
-            assert app.screen.query_one("#prompt", Input).value == "x" and chat.value == "더 해줘"
+            assert app.screen.query_one("#prompt", MultiLineInput).value == "x" and chat.value == "더 해줘"
             await pilot.press("escape")
             await pilot.press("ctrl+s")
             assert isinstance(app.screen, ConfirmScreen)
@@ -360,7 +361,7 @@ def test_한글_자판에서도_ctrl_n으로_새_작업_창이_뜬다(env, repo,
         notes = []
         app.notify = lambda message, **kw: notes.append(str(message))
         async with app.run_test(size=(160, 45)) as pilot:
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             app.query_one("#" + where).focus()
             await pilot.pause()
             await _feed(pilot, raw)
@@ -381,7 +382,7 @@ def test_채팅_입력의_한글은_단축키로_바뀌지_않고_글자로_들�
     async def scenario():
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(160, 45)) as pilot:
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             chat.focus()
             await pilot.pause()
             await _feed(pilot, "\x1b[12636;;12636u")  # 수식키 없는 ㅜ (같은 자리 n)
@@ -397,7 +398,7 @@ def test_채팅_입력의_한글은_단축키로_바뀌지_않고_글자로_들�
             assert isinstance(app.screen, NewJobScreen)
             await _feed(pilot, "\x1b[12610;;12610u")  # ㅂ
             assert isinstance(app.screen, NewJobScreen)
-            assert app.screen.query_one("#prompt", Input).value == "ㅂ"
+            assert app.screen.query_one("#prompt", MultiLineInput).value == "ㅂ"
 
     try:
         _run(scenario())
@@ -414,7 +415,7 @@ def test_알아보지_못한_자판의_ctrl_키는_한_번만_알린다(env, rep
         notes = []
         app.notify = lambda message, **kw: notes.append(str(message))
         async with app.run_test(size=(160, 45)) as pilot:
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             chat.focus()
             await pilot.pause()
             notes.clear()
@@ -651,7 +652,7 @@ def test_프로젝트_목록에서_고른_디렉토리에서_새_작업을_시�
 
             await pilot.press("ctrl+n")
             assert app.screen.query_one("#dir", Input).value == str(other.resolve())
-            app.screen.query_one("#prompt", Input).value = "x"
+            app.screen.query_one("#prompt", MultiLineInput).value = "x"
             await pilot.press("enter")
             await _until(pilot, lambda: store.list_jobs() and store.list_jobs()[0].is_terminal)
 
@@ -845,7 +846,7 @@ def test_r로_지운_작업은_목록에서_바로_사라지고_남은_작업을
                 await pilot.press("n")
                 await pilot.pause()
                 assert table.row_count == 2 and len(app.screen_stack) == 1
-            chat = app.query_one("#chat", Input)           # 입력 칸에서는 글자를 지우는 키다
+            chat = app.query_one("#chat", MultiLineInput)           # 입력 칸에서는 글자를 지우는 키다
             chat.focus()
             chat.value = "ab"
             await pilot.press("backspace")
@@ -962,7 +963,7 @@ def test_이어간_작업도_이전_내용을_모두_보여주고_키보드로_�
 
             timeline = app.query_one("#timeline")
             await _until(pilot, lambda: timeline.max_scroll_y > 0 and timeline.scroll_y == timeline.max_scroll_y)
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             chat.focus()
             await pilot.press("pageup")  # 채팅 입력 중에도 이전 내용으로 올라간다
             await pilot.pause()
@@ -993,7 +994,7 @@ def test_ctrl_c로_어디서든_종료하고_실행중인_작업은_계속된다
         async with app.run_test(size=(160, 45)) as pilot:
             await _until(pilot, lambda: store.get_job(launched.job.id).status == "running")
             if where == "chat":
-                app.query_one("#chat", Input).focus()
+                app.query_one("#chat", MultiLineInput).focus()
             elif where == "dialog":
                 await pilot.press("ctrl+n")
             else:
@@ -1064,7 +1065,7 @@ def test_결과물_폴더는_결과물이_있는_작업에서만_보이고_클�
             await _until(pilot, lambda: (env / "opened.txt").exists())
             assert (env / "opened.txt").read_text().split() == [str(cfg.artifacts_dir(shots.id))]
 
-            app.query_one("#chat", Input).focus()
+            app.query_one("#chat", MultiLineInput).focus()
             await pilot.press("ctrl+f")   # 채팅 입력 중에도 열린다
             await _until(pilot, lambda: len((env / "opened.txt").read_text().split()) == 2)
 
@@ -1209,7 +1210,7 @@ def test_env_읽기_허용은_새_작업_창에서_사람이_켠_작업에만_�
     async def scenario():
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(160, 45)) as pilot:
-            chat = app.query_one("#chat", Input)                # 채팅 입력으로 시작한 작업은 허용하지 않는다
+            chat = app.query_one("#chat", MultiLineInput)                # 채팅 입력으로 시작한 작업은 허용하지 않는다
             chat.focus()
             chat.value = "첫 작업"
             await pilot.press("enter")
@@ -1219,7 +1220,7 @@ def test_env_읽기_허용은_새_작업_창에서_사람이_켠_작업에만_�
             await pilot.press("ctrl+n")
             box = app.screen.query_one("#allow-env")
             assert box.value is False                           # 기본은 꺼져 있다
-            app.screen.query_one("#prompt", Input).value = "둘째 작업"
+            app.screen.query_one("#prompt", MultiLineInput).value = "둘째 작업"
             box.value = True
             await pilot.press("enter")
             await _until(pilot, lambda: len(store.list_jobs()) == 2)
@@ -1335,7 +1336,7 @@ def test_작업_목록에서_Space로_여러_개를_골라_한꺼번에_삭제�
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(160, 45)) as pilot:
             table = app.query_one("#jobs", DataTable)
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             await _until(pilot, lambda: all(j.is_terminal for j in store.list_jobs()))
             await _until(pilot, lambda: app.selected_id == 4)
             table.focus()
@@ -1413,7 +1414,7 @@ def test_Ctrl_Y는_보이지_않는_부분까지_타임라인_전체를_복사�
             await _until(pilot, lambda: app.selected_id == 2)
             for n in range(300):   # 화면을 훨씬 넘는 긴 타임라인
                 store.add_event(2, "architect", "tool", f"Bash step-{n}")
-            app.query_one("#chat", Input).focus()   # 채팅 입력 중에도 된다
+            app.query_one("#chat", MultiLineInput).focus()   # 채팅 입력 중에도 된다
 
             await pilot.press("ctrl+y")
             await pilot.pause()
@@ -1681,8 +1682,8 @@ def test_새_작업_창에서_파생하면_목록에_부모_표시가_보이고_
             box.value = True
             await pilot.pause()
             assert screen.query_one("#dir", Input).disabled and not screen.query_one("#no-worktree").display
-            screen.query_one("#prompt", Input).value = "이어서 테스트 추가"
-            screen.query_one("#prompt", Input).focus()
+            screen.query_one("#prompt", MultiLineInput).value = "이어서 테스트 추가"
+            screen.query_one("#prompt", MultiLineInput).focus()
             await pilot.press("enter")
             # 파생 작업은 백그라운드에서 만든다: 다 만들어지면 새 작업이 선택된다
             await _until(pilot, lambda: len(store.list_jobs()) == 2 and app.selected_id == store.list_jobs()[0].id)
@@ -1867,8 +1868,8 @@ async def _submit_derive(pilot, app, prompt: str) -> None:
     screen = app.screen
     assert isinstance(screen, NewJobScreen)
     screen.query_one("#derive", Checkbox).value = True
-    screen.query_one("#prompt", Input).value = prompt
-    screen.query_one("#prompt", Input).focus()
+    screen.query_one("#prompt", MultiLineInput).value = prompt
+    screen.query_one("#prompt", MultiLineInput).focus()
     await pilot.press("enter")
     await pilot.pause()
 
@@ -2023,7 +2024,7 @@ def test_프로젝트를_고르면_그_작업만_보이고_돌아오면_보던_�
             await _to_key(pilot, app, "1")
             assert app.selected_id == 1
 
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             chat.value = "쓰던 글"
             await _to_project(pilot, app, b)
             assert app.scope == b and app.project_dir == b
@@ -2180,7 +2181,7 @@ def test_목록에서_뺀_프로젝트의_작업은_기타에_보이고_기타�
             assert app.focused is app.query_one("#bundle")             # 메뉴를 닫으면 묶음 패널로
 
             app._clear_selection()                                     # 작업을 고르지 않은 채 보내면
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             chat.focus()
             chat.value = "어디에 만들지?"
             await pilot.press("enter")
@@ -2965,6 +2966,186 @@ def test_작업_목록은_끝난_작업도_동그라미로_보이고_색으로_�
             assert cell(app, done_id) == ("●", {"green"})                # 끝난 작업: 초록 동그라미
             assert cell(app, running.id) == ("●", {"bold yellow"})       # 실행 중: 굵은 노랑 동그라미
             assert cell(app, failed.id) == ("✗", {"bold red"})           # 실패는 그대로
+
+    try:
+        _run(scenario())
+    finally:
+        store.close()
+
+
+# ── 여러 줄 입력 (채팅·새 작업 요청) ───────────────────────────────
+
+from textual import events  # noqa: E402
+
+from coliday.tui import ConfirmScreen  # noqa: E402
+
+
+def _asks(app) -> list[str]:
+    return [str(w.content) for w in app.query_one("#timeline").query(".ask")]
+
+
+def test_채팅에_여러_줄을_붙여_넣고_Enter_로_새_작업을_시작한다(env, repo):
+    cfg = config.load()
+    store = Store(cfg.db_path)
+    pasted = "주문 취소 API 추가\r\n- 환불도 처리\r\n- 테스트 작성"
+
+    async def scenario():
+        app = ColidayApp(cfg, store, default_dir=str(repo))
+        async with app.run_test(size=(160, 45)) as pilot:
+            chat = app.query_one("#chat", MultiLineInput)
+            chat.focus()
+            await pilot.pause()
+            app.post_message(events.Paste(pasted))  # 터미널의 붙여 넣기(bracketed paste)는 앱으로 들어온다
+            await pilot.pause()
+            assert chat.value == "주문 취소 API 추가\n- 환불도 처리\n- 테스트 작성"
+            assert store.list_jobs() == []  # 줄바꿈이 보내기가 되지 않는다
+            await pilot.press("enter")
+            await _until(pilot, lambda: len(store.list_jobs()) == 1)
+            job = store.list_jobs()[0]
+            assert job.prompt == "주문 취소 API 추가\n- 환불도 처리\n- 테스트 작성"
+            await _until(pilot, lambda: chat.value == "")
+            await _until(pilot, lambda: _keys(app) == [str(job.id)])
+            cell = _cell(app, str(job.id))
+            assert "\n" not in cell and "주문 취소 API 추가 - 환불도 처리" in cell  # 목록은 한 줄
+            await _until(pilot, lambda: any("- 테스트 작성" in a for a in _asks(app)))
+            ask = next(a for a in _asks(app) if "주문 취소" in a)
+            assert all(line in ask.splitlines() for line in ("주문 취소 API 추가", "- 환불도 처리", "- 테스트 작성"))
+            await _until(pilot, lambda: store.get_job(job.id).is_terminal)
+
+    try:
+        _run(scenario())
+    finally:
+        store.close()
+
+
+def test_고른_작업에_Shift_Enter_로_두_줄을_써서_이어서_시킨다(env, repo):
+    cfg = config.load()
+    store = Store(cfg.db_path)
+    job = _done(store, repo, "처음 요청")
+
+    async def scenario():
+        app = ColidayApp(cfg, store, default_dir=str(repo))
+        async with app.run_test(size=(160, 45)) as pilot:
+            await _until(pilot, lambda: app.selected_id == job.id)
+            chat = app.query_one("#chat", MultiLineInput)
+            await pilot.press("a")  # 작업 목록에서 글자를 치면 채팅 입력으로
+            assert app.focused is chat
+            await pilot.press("shift+enter", "b", "ctrl+j", "c")
+            assert chat.value == "a\nb\nc"
+            await pilot.press("enter")
+            await _until(pilot, lambda: store.last_follow_up(job.id) is not None)
+            assert store.last_follow_up(job.id).message == "a\nb\nc"
+            assert chat.value == ""
+            await _until(pilot, lambda: store.get_job(job.id).is_terminal)
+            follow_ups = [e for e in store.events(job.id) if e.kind == "prompt"]
+            assert len(follow_ups) == 1
+
+    try:
+        _run(scenario())
+    finally:
+        store.close()
+
+
+def test_작업_목록에_포커스가_있을_때_붙여_넣으면_채팅_입력으로_한_번만_들어간다(env, repo):
+    cfg = config.load()
+    store = Store(cfg.db_path)
+    _done(store, repo, "처음 요청")
+
+    async def scenario():
+        app = ColidayApp(cfg, store, default_dir=str(repo))
+        async with app.run_test(size=(160, 45)) as pilot:
+            table = app.query_one("#jobs", DataTable)
+            table.focus()
+            await pilot.pause()
+            app.post_message(events.Paste("하나\n둘"))
+            await pilot.pause()
+            chat = app.query_one("#chat", MultiLineInput)
+            assert app.focused is chat
+            assert chat.value == "하나\n둘"
+
+    try:
+        _run(scenario())
+    finally:
+        store.close()
+
+
+def test_대화_상자_위에서_붙여_넣은_글은_채팅_입력으로_새지_않는다(env, repo):
+    cfg = config.load()
+    store = Store(cfg.db_path)
+
+    async def scenario():
+        app = ColidayApp(cfg, store, default_dir=str(repo))
+        async with app.run_test(size=(160, 45)) as pilot:
+            app.push_screen(ConfirmScreen("정말 할까요?"))
+            await pilot.pause()
+            app.post_message(events.Paste("새면 안 되는 글"))
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            assert app.query_one("#chat", MultiLineInput).value == ""
+
+    try:
+        _run(scenario())
+    finally:
+        store.close()
+
+
+def test_새_작업_창의_요청칸에_여러_줄을_붙여_넣고_시작한다(env, repo):
+    cfg = config.load()
+    store = Store(cfg.db_path)
+
+    async def scenario():
+        app = ColidayApp(cfg, store, default_dir=str(repo))
+        async with app.run_test(size=(160, 45)) as pilot:
+            await pilot.press("ctrl+n")
+            assert isinstance(app.screen, NewJobScreen)
+            prompt = app.screen.query_one("#prompt", MultiLineInput)
+            assert app.focused is prompt
+            app.post_message(events.Paste("첫 줄\r\n둘째 줄"))
+            await pilot.pause()
+            assert prompt.value == "첫 줄\n둘째 줄" and isinstance(app.screen, NewJobScreen)
+            assert app.query_one("#chat", MultiLineInput).value == ""  # 메인 화면 채팅으로 새지 않는다
+            await pilot.press("shift+enter")
+            prompt.insert_text_at_cursor("셋째 줄")
+            await pilot.press("enter")
+            await _until(pilot, lambda: len(store.list_jobs()) == 1)
+            assert store.list_jobs()[0].prompt == "첫 줄\n둘째 줄\n셋째 줄"
+
+            # 디렉토리 칸에서 Enter 도 그대로 시작이다
+            await pilot.press("ctrl+n")
+            app.screen.query_one("#prompt", MultiLineInput).value = "넷\n다섯"
+            app.screen.query_one("#dir").focus()
+            await pilot.pause()
+            await pilot.press("enter")
+            await _until(pilot, lambda: len(store.list_jobs()) == 2)
+            assert {j.prompt for j in store.list_jobs()} == {"첫 줄\n둘째 줄\n셋째 줄", "넷\n다섯"}
+
+    try:
+        _run(scenario())
+    finally:
+        store.close()
+
+
+def test_여러_줄_채팅_입력이_자라도_낮은_화면에서_하단_안내가_밀려나지_않는다(env, repo):
+    cfg = config.load()
+    store = Store(cfg.db_path)
+
+    async def scenario():
+        app = ColidayApp(cfg, store, default_dir=str(repo))
+        async with app.run_test(size=(80, 24)) as pilot:
+            chat = app.query_one("#chat", MultiLineInput)
+            chat.focus()
+            await pilot.pause()
+            app.post_message(events.Paste("\n".join(f"{i}번째 줄" for i in range(30))))
+            await pilot.pause()
+            await pilot.pause(0.1)
+            assert chat.outer_size.height == 8  # 최대 높이에서 멈추고 안에서 스크롤
+            hint = app.query_one("#key-hint")
+            footer = app.query_one("Footer")
+            assert chat.region.bottom <= hint.region.y and hint.region.bottom <= footer.region.y
+            assert footer.region.bottom == 24 and footer.region.height == 1
+            assert app.query_one("#jobs").region.height > 0
+            await pilot.press("escape")  # Esc 는 여러 줄 입력에서도 작업 목록으로
+            assert app.focused is app.query_one("#jobs", DataTable)
 
     try:
         _run(scenario())

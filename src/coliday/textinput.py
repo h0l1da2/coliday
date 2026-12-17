@@ -8,20 +8,30 @@ Textual 은 커서를 숨긴 채 렌더할 때마다 하드웨어 커서를 `app
 그래서 조합 글자가 엉뚱한 곳에 보였다. 또 글자 하나마다 화면 전체 레이아웃을 다시 계산해(virtual_size 가 layout 반응형)
 큰 화면에서는 키 입력이 수십~수백 ms 늦었다.
 
+여러 줄 입력(채팅·새 작업 요청)은 `MultiLineInput`(TextArea 기반)을 쓴다. Input 은 여러 줄을 붙여 넣으면 첫 줄만 넣는다.
+Enter 는 보내기(Submitted), Shift+Enter·Ctrl+J·Alt+Enter 는 줄바꿈이다. 터미널이 Shift+Enter 를 Enter 와 구분해 보내려면
+kitty 키보드 프로토콜이 필요하다 (없으면 Ctrl+J 만 줄바꿈이다. Option+Enter 는 `ESC CR` 이라 Enter 로 읽힌다).
+
 Textual 의 비공개 동작(`Input._watch_value` 안의 refresh, `_position_to_cell`)에 기대는 코드는 이 파일에만 둔다.
 Textual 을 올리면 tests/test_textinput.py 가 깨져 알려 준다 (pyproject 는 textual>=8,<9).
 """
 
 from __future__ import annotations
 
+from textual import events
+from textual.actions import SkipAction
 from textual.app import App
+from textual.binding import Binding
 from textual.css.query import NoMatches
 from textual.geometry import Offset, Region
+from textual.message import Message
 from textual.reactive import reactive
 from textual.widget import Widget
 from textual.widgets import Input, TextArea
 
-__all__ = ["ImeInput", "cursor_target", "hardware_cursor", "sync_cursor"]
+from coliday import safetext
+
+__all__ = ["ImeInput", "ImeTextArea", "MultiLineInput", "cursor_target", "hardware_cursor", "sync_cursor"]
 
 
 class ImeInput(Input):
@@ -89,16 +99,135 @@ class ImeInput(Input):
         self.scroll_to_region(Region(self._cursor_offset, 0, width=1, height=1), force=True, animate=False)
 
     def _place_cursor(self) -> None:
-        """Textual 이 방금 넣은 app.cursor_position 을 실제 커서 칸으로 덮어쓴다 (첫 프레임부터 맞게).
+        _place_cursor(self)
 
-        포커스가 없는 칸의 값이 바뀌어도 Textual 은 하드웨어 커서를 그 칸으로 옮긴다: 그때도 포커스 기준 목표로 되돌린다.
-        아직 배치 전이라 목표를 모르면 그대로 둔다 (렌더 뒤 sync_cursor 가 맞춘다).
-        """
-        if not self.is_mounted:
+
+def _place_cursor(widget: Widget) -> None:
+    """Textual 이 방금 넣은 app.cursor_position 을 실제 커서 칸으로 덮어쓴다 (첫 프레임부터 맞게).
+
+    포커스가 없는 칸의 값이 바뀌어도 Textual 은 하드웨어 커서를 그 칸으로 옮긴다: 그때도 포커스 기준 목표로 되돌린다.
+    아직 배치 전이라 목표를 모르면 그대로 둔다 (렌더 뒤 sync_cursor 가 맞춘다).
+    """
+    if not widget.is_mounted:
+        return
+    app = widget.app
+    want = cursor_target(app, getattr(app, "cursor_fallback", "#chat"))
+    if want is not None:
+        app.cursor_position = want
+
+
+class ImeTextArea(TextArea):
+    """TextArea 와 같다. 다른 점:
+
+    1. 커서가 깜빡이지 않는다 (ImeInput 과 같은 이유: 깜빡일 때마다 조합 중인 글자 위로 줄을 다시 그린다).
+    2. 하드웨어 커서를 포커스 기준 목표에 둔다: 기본 TextArea 는 포커스가 없어도 글이 바뀌거나 스크롤되면
+       app.cursor_position 을 자기 커서로 옮긴다.
+    3. 붙여 넣은 글의 \r\n·\r 을 \n 으로 바꾸고 터미널 제어 문자를 걸러 낸다 (safetext.printable).
+    4. 기본값: 줄 강조 없음, 자동 줄바꿈(soft wrap).
+    """
+
+    cursor_blink = reactive(False, init=False)
+
+    def __init__(self, text: str = "", *, soft_wrap: bool = True, highlight_cursor_line: bool = False,
+                 **kwargs) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(text, soft_wrap=soft_wrap, highlight_cursor_line=highlight_cursor_line, **kwargs)
+
+    async def _on_paste(self, event: events.Paste) -> None:
+        # Textual 은 MRO 의 _on_paste 를 클래스마다 부른다: TextArea._on_paste 가 한 번 더 넣지 않게 막는다.
+        event.stop()
+        event.prevent_default()
+        self.paste_text(event.text)
+
+    def paste_text(self, text: str) -> None:
+        """붙여 넣기: 선택 영역(없으면 커서 자리)을 걸러 낸 글로 바꾸고 커서를 그 끝에 둔다."""
+        if self.read_only:
             return
-        want = cursor_target(self.app, getattr(self.app, "cursor_fallback", "#chat"))
-        if want is not None:
-            self.app.cursor_position = want
+        text = safetext.printable(text)
+        if text:
+            self.replace(text, *self.selection, maintain_selection_offset=False)
+
+    def _watch_selection(self, previous_selection, selection) -> None:  # type: ignore[no-untyped-def]
+        super()._watch_selection(previous_selection, selection)
+        _place_cursor(self)
+
+    def _watch_scroll_x(self) -> None:
+        super()._watch_scroll_x()
+        _place_cursor(self)
+
+    def _watch_scroll_y(self) -> None:
+        super()._watch_scroll_y()
+        _place_cursor(self)
+
+    def _watch_has_focus(self, focus: bool) -> None:
+        super()._watch_has_focus(focus)
+        _place_cursor(self)
+
+    def on_resize(self) -> None:
+        if self.has_focus:  # 높이가 자라거나 줄이 다시 감기면 커서가 화면 밖에 남을 수 있다
+            self.call_after_refresh(self.scroll_cursor_visible)
+
+
+class MultiLineInput(ImeTextArea):
+    """여러 줄을 받는 한 칸 입력. 내용만큼 자라고(max-height 까지) 그 뒤로는 안에서 스크롤한다.
+
+    - Enter: Submitted 를 보낸다 (줄을 넣지 않는다).
+    - Shift+Enter · Ctrl+J · Alt+Enter: 줄바꿈. priority 바인딩이라 한글 자판의 Ctrl+ㅓ 도 Ctrl+J 로 잡힌다 (LayoutKeysMixin).
+    - PgUp/PgDn 은 처리하지 않고 넘긴다 (앱의 타임라인 스크롤).
+    - Input 과 같은 이름의 API: value, insert_text_at_cursor, placeholder, clear.
+    """
+
+    DEFAULT_CSS = """
+    MultiLineInput {
+        height: auto;
+        min-height: 3;
+        max-height: 8;
+    }
+    """
+
+    BINDINGS = [Binding("shift+enter,ctrl+j,alt+enter", "newline", "줄바꿈", show=False, priority=True)]
+
+    class Submitted(Message):
+        """Enter 를 눌렀다. value 는 그때의 글 전체 (여러 줄)."""
+
+        def __init__(self, input: MultiLineInput, value: str) -> None:
+            super().__init__()
+            self.input = input
+            self.value = value
+
+        @property
+        def control(self) -> MultiLineInput:
+            return self.input
+
+    async def _on_key(self, event: events.Key) -> None:
+        if event.key == "enter":
+            # TextArea._on_key 가 줄을 넣지 않게 막는다 (super 를 부르지 않는다: Textual 이 MRO 마다 따로 부른다)
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.Submitted(self, self.text))
+
+    def action_newline(self) -> None:
+        if self.read_only:
+            return
+        self.replace("\n", *self.selection, maintain_selection_offset=False)
+
+    def action_cursor_page_up(self) -> None:
+        raise SkipAction()
+
+    def action_cursor_page_down(self) -> None:
+        raise SkipAction()
+
+    @property
+    def value(self) -> str:
+        return self.text
+
+    @value.setter
+    def value(self, text: str) -> None:
+        self.load_text(text)
+        self.move_cursor(self.document.end)
+
+    def insert_text_at_cursor(self, text: str) -> None:
+        """커서 자리(선택 영역이 있으면 그 자리)에 글을 넣는다. 걸러 내지 않는다 (키 입력 한 글자용)."""
+        self.replace(text, *self.selection, maintain_selection_offset=False)
 
 
 def hardware_cursor(widget: Widget) -> Offset | None:

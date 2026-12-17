@@ -1,6 +1,6 @@
 """긴 채팅·많은 작업에서도 입력이 막히지 않는가 (coliday 앱 수준 회귀).
 
-- 글자 입력이 화면 전체 레이아웃을 부르지 않는다 (ImeInput)
+- 글자 입력이 화면 전체 레이아웃을 부르지 않는다 (ImeInput·MultiLineInput)
 - 긴 채팅도 타임라인 위젯 수에 상한이 있다 (최근 차례만 올리고 '더 보기')
 - 1초 갱신이 선택한 작업의 이벤트 전체를 읽지 않고, DB 가 그대로면 목록을 다시 읽지 않는다
 - 그래도 1초 갱신 결과(상태·새 이벤트·경과 시간·.env 안내·다른 프로젝트 알림)는 그대로 보인다
@@ -24,6 +24,7 @@ from textual.widgets import DataTable, Input, Markdown, TextArea  # noqa: E402
 
 from coliday import config, jobs, team, tui  # noqa: E402
 from coliday.store import Store  # noqa: E402
+from coliday.textinput import MultiLineInput  # noqa: E402
 from coliday.tui import ColidayApp, NewJobScreen, RoleEditScreen, TimelineMore, timeline_text  # noqa: E402
 
 REPORT = "## 보고\n\n" + "- 항목 `code` **굵게** 설명이 길게 이어지는 줄입니다.\n" * 40
@@ -95,16 +96,22 @@ def _status_cell(app, job_id):
     return mark, {str(span.style) for span in text.spans if text.plain[span.start:span.end] == mark}
 
 
-def _drawn_cursor(widget: Input) -> Offset | None:
-    """화면에 그려진 커서 칸 (입력칸 첫 줄에서 커서 스타일이 칠해진 세그먼트). 구현의 계산식을 쓰지 않는 기준."""
-    cursor = widget.get_component_rich_style("input--cursor")
-    x = 0
-    for segment in widget.render_line(0):
-        style = segment.style
-        if (style is not None and not segment.control and style.reverse == cursor.reverse
-                and style.bgcolor == cursor.bgcolor and style.color == cursor.color):
-            return Offset(widget.content_region.x + x, widget.content_region.y)
-        x += segment.cell_length
+def _drawn_cursor(widget: Input | TextArea) -> Offset | None:
+    """화면에 그려진 커서 칸 (커서 스타일이 칠해진 세그먼트). 구현의 계산식을 쓰지 않는 기준.
+
+    Input 은 첫 줄만, 여러 줄 입력(TextArea)은 보이는 모든 줄을 찾는다.
+    """
+    component = "text-area--cursor" if isinstance(widget, TextArea) else "input--cursor"
+    cursor = widget.get_component_rich_style(component)
+    region = widget.content_region
+    for y in range(region.height if isinstance(widget, TextArea) else 1):
+        x = 0
+        for segment in widget.render_line(y):
+            style = segment.style
+            if (style is not None and not segment.control and style.reverse == cursor.reverse
+                    and style.bgcolor == cursor.bgcolor and style.color == cursor.color):
+                return Offset(region.x + x, region.y + y)
+            x += segment.cell_length
     return None
 
 
@@ -122,7 +129,7 @@ def test_긴_채팅을_골라도_글자_입력은_화면_전체_레이아웃을_
     async def scenario():
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(160, 45)) as pilot:
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             chat.focus()
             await _settle(pilot)
             screen = app.screen
@@ -393,7 +400,7 @@ def test_다른_연결이_바꾼_상태와_새_이벤트와_다른_프로젝트_
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(160, 45)) as pilot:
             await _until(pilot, lambda: app.selected_id == job.id)
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             assert "실행 중" in chat.placeholder
             writer.add_event(job.id, "개발자", "tool", "마지막 도구")
             writer.finish_job(job.id, "succeeded", phase="끝남")
@@ -427,7 +434,7 @@ def test_입력_중에는_갱신을_미루되_연속_3번까지만이다(env, re
             original = app.refresh_jobs
             app.refresh_jobs = lambda *a, **k: (ran.append(1), original(*a, **k))[1]
             other.update_job(job.id, phase="바뀜")
-            app.query_one("#chat", Input).insert_text_at_cursor("가")
+            app.query_one("#chat", MultiLineInput).insert_text_at_cursor("가")
             await pilot.pause()
             for _ in range(3):
                 app._tick()
@@ -457,7 +464,7 @@ def test_계속_치는_중에도_상태_변경은_4초_안에_보인다(env, rep
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(160, 45)) as pilot:
             await _until(pilot, lambda: app.selected_id == job.id)
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             chat.focus()
             changed_at = seen_at = None
             start = time.monotonic()
@@ -481,14 +488,14 @@ def test_계속_치는_중에도_상태_변경은_4초_안에_보인다(env, rep
 # ── 하드웨어 커서: 조합 중인 한글이 뜨는 자리 ─────────────────────────────
 
 
-def test_채팅_입력의_하드웨어_커서는_끝_스크롤_Home_창크기변경에도_그려진_칸에_있다(env, repo):
+def test_채팅_입력의_하드웨어_커서는_끝_줄감김_Home_창크기변경에도_그려진_칸에_있다(env, repo):
     cfg = config.load()
     store = Store(cfg.db_path)
 
     async def scenario():
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(100, 30)) as pilot:
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             chat.focus()
             await _settle(pilot)
             assert app.cursor_position == _drawn_cursor(chat)  # 빈 칸
@@ -498,8 +505,10 @@ def test_채팅_입력의_하드웨어_커서는_끝_스크롤_Home_창크기변
             for _ in range(60):
                 chat.insert_text_at_cursor("가")
             await _settle(pilot)
-            assert chat.scroll_x > 0
-            assert app.cursor_position == _drawn_cursor(chat)  # 가로 스크롤
+            assert chat.scroll_x == 0 and chat.wrapped_document.height > 1  # 가로로 스크롤하지 않고 줄이 감긴다
+            assert chat.content_region.height == chat.wrapped_document.height  # 감긴 줄만큼 칸이 자란다
+            assert _drawn_cursor(chat) is not None
+            assert app.cursor_position == _drawn_cursor(chat)  # 감긴 마지막 줄
             await pilot.press("home")
             await _settle(pilot)
             assert app.cursor_position == _drawn_cursor(chat)
@@ -523,7 +532,7 @@ def test_새_작업_창을_연_직후와_닫은_직후_하드웨어_커서(env, 
     async def scenario():
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(100, 30)) as pilot:
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             chat.focus()
             chat.insert_text_at_cursor("쓰던 글")
             await _settle(pilot)
@@ -531,7 +540,7 @@ def test_새_작업_창을_연_직후와_닫은_직후_하드웨어_커서(env, 
             await pilot.press("ctrl+n")
             await _settle(pilot)
             assert isinstance(app.screen, NewJobScreen)
-            prompt = app.screen.query_one("#prompt", Input)
+            prompt = app.screen.query_one("#prompt", MultiLineInput)
             assert app.cursor_position == _drawn_cursor(prompt)  # 아무것도 치기 전에 (첫 조합 글자 자리)
             await pilot.press("가")
             await _settle(pilot)
@@ -555,7 +564,7 @@ def test_작업_목록에_포커스가_있으면_하드웨어_커서는_채팅_�
     async def scenario():
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(100, 30)) as pilot:
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             chat.focus()
             chat.insert_text_at_cursor("abc")
             await _settle(pilot)
@@ -610,7 +619,7 @@ def test_가만히_있으면_하드웨어_커서를_다시_고치지_않는다(e
     async def scenario():
         app = ColidayApp(cfg, store, default_dir=str(repo))
         async with app.run_test(size=(100, 30)) as pilot:
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             chat.focus()
             chat.insert_text_at_cursor("가나다")
             await pilot.pause(0.5)
@@ -654,7 +663,7 @@ def test_긴_채팅에서_글자가_화면에_나오기까지_오래_걸리지_�
         app.post_display_hook = hook
         async with app.run_test(size=(160, 45)) as pilot:
             await _until(pilot, lambda: app.selected_id is not None)
-            chat = app.query_one("#chat", Input)
+            chat = app.query_one("#chat", MultiLineInput)
             chat.focus()
             await pilot.pause(0.5)
             delays = []

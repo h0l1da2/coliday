@@ -44,7 +44,7 @@ from coliday import gitops, guard, joblist, jobs, projects, remote, team, textin
 from coliday import scope as scopes
 from coliday.layoutkeys import LayoutKeysMixin, latin_key
 from coliday.safetext import printable
-from coliday.textinput import ImeInput
+from coliday.textinput import ImeInput, MultiLineInput
 from coliday.config import Config
 from coliday.jobs import STATUS_ICON, JobError, NotARepoError, WorktreeRemoveError
 from coliday.store import FOLLOW_UP, QUEUED, RESULT, EventRow, Job, Phase, PhaseError, Store
@@ -128,7 +128,7 @@ class NewJobScreen(ModalScreen[tuple[str, str, bool, bool, int | None] | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
             yield Label("새 작업", id="dialog-title")
-            yield ImeInput(placeholder="팀장에게 시킬 일 (Enter 로 시작)", id="prompt")
+            yield MultiLineInput(placeholder="팀장에게 시킬 일 (Enter 시작 · Shift+Enter/Ctrl+J 줄바꿈)", id="prompt")
             if self._derive_from is not None:
                 yield Checkbox(f"선택한 작업 #{self._derive_from} 에서 파생 (그 변경 위에서 새 worktree·새 세션)",
                                self._derive, id="derive")
@@ -142,7 +142,7 @@ class NewJobScreen(ModalScreen[tuple[str, str, bool, bool, int | None] | None]):
 
     def on_mount(self) -> None:
         self._show_derive()
-        self.query_one("#prompt", Input).focus()
+        self.query_one("#prompt", MultiLineInput).focus()
 
     @property
     def _deriving(self) -> bool:
@@ -156,9 +156,10 @@ class NewJobScreen(ModalScreen[tuple[str, str, bool, bool, int | None] | None]):
         self.query_one("#no-worktree", Checkbox).display = not deriving
 
     @on(Input.Submitted)
+    @on(MultiLineInput.Submitted)
     @on(Button.Pressed, "#ok")
     def _submit(self) -> None:
-        prompt = self.query_one("#prompt", Input).value.strip()
+        prompt = self.query_one("#prompt", MultiLineInput).value.strip()
         if not prompt:
             self.notify("요청 내용을 입력하세요.", severity="warning")
             return
@@ -1215,8 +1216,9 @@ class ColidayApp(LayoutKeysMixin, App[None]):
     #diff-pane { height: 1fr; border: round $accent; }
     #right.-bundle-focus #bundle { height: 3fr; }
     #right.-diff-focus #diff-pane { height: 3fr; }
-    #chat, #chat:focus { border-left: none; border-right: none; }
-    #prompt, #prompt:focus { border-left: none; border-right: none; }
+    /* 여러 줄 입력: 내용만큼 자라다 max-height 에서 멈추고 안에서 스크롤한다 (좌우 테두리 없음: 아래 compose 주석) */
+    #chat, #chat:focus { height: auto; min-height: 3; max-height: 8; padding: 0 1; border-left: none; border-right: none; }
+    #prompt, #prompt:focus { max-height: 10; border-left: none; border-right: none; }
     #projects:focus-within, #jobs:focus-within, #timeline:focus, #bundle:focus, #diff-pane:focus-within { border: round $warning; }
     NewJobScreen, AddProjectScreen, ModelScreen, TeamScreen, RoleEditScreen, ConfirmScreen, ListMenuScreen, NameScreen,
     BundleScreen, EnvPromptScreen {
@@ -1248,7 +1250,7 @@ class ColidayApp(LayoutKeysMixin, App[None]):
     EnvPromptScreen #dialog Label { width: 100%; }
     #env-prompt-job { color: $text-muted; }
     #env-prompt-reason { margin-top: 1; padding: 0 1; border-left: thick $warning; }
-    #dialog Input, #dialog Checkbox, #dialog Select { margin-top: 1; }
+    #dialog Input, #dialog MultiLineInput, #dialog Checkbox, #dialog Select { margin-top: 1; }
     #local-fields, #ssh-fields, #ssh-address { height: auto; }
     #ssh-fields Input { margin-top: 0; }  /* 칸이 많다: 테두리만으로 구분해 낮은 터미널에서도 한 화면에 들어오게 */
     #ssh-fields { margin-top: 1; }
@@ -1338,7 +1340,7 @@ class ColidayApp(LayoutKeysMixin, App[None]):
         self._timeline_hidden = 0  # 아직 올리지 않은 앞 차례 수
         self._timeline_from_id = 0  # 올린 첫 이벤트 id (0: 처음부터 다 올림)
         self._timeline_location: Widget | None = None  # 위치 줄 (앞 차례를 다 올리면 첫 요청을 그 위에 붙인다)
-        self._chat_input: Input | None = None
+        self._chat_input: MultiLineInput | None = None
         # .env 허용을 기다리며 끝난 작업을 묻는 창: 같은 결과((작업, 끝난 시각))로는 한 번만 묻는다 (메모리만)
         self._env_prompted: set[tuple[int, float | None]] = set()
         self._env_queue: deque[int] = deque()  # 물어볼 작업 (한 번에 창 하나)
@@ -1360,9 +1362,9 @@ class ColidayApp(LayoutKeysMixin, App[None]):
                     yield Static("작업을 선택하세요.", id="diff")
         # 입력 칸은 화면 너비를 다 쓰고 좌우 테두리가 없다: 한글을 조합하는 동안 터미널(macOS 터미널 등)이 조합 중인 글자를
         # 커서 자리에 끼워 넣어 그 줄의 오른쪽을 밀어내는데, 오른쪽에 테두리나 다른 패널이 있으면 그것이 튀어나와 보인다.
-        # select_on_focus 를 끄지 않으면 포커스를 받을 때 전체 선택돼 다음 글자가 쓴 내용을 지운다.
-        yield ImeInput(id="chat", select_on_focus=False)
-        yield Static("아래 단축키는 Ctrl 키를 누른 채로 입력합니다 (예: Ctrl+N 새 작업). 글자만 치면 채팅 입력으로 들어갑니다.", id="key-hint")
+        # 여러 줄을 붙여 넣으면 다 들어가고 Shift+Enter·Ctrl+J 로 줄을 바꾼다 (Enter 는 보내기).
+        yield MultiLineInput(id="chat")
+        yield Static("Enter 보내기 · Shift+Enter/Ctrl+J 줄바꿈 · 아래 단축키는 Ctrl 과 함께 (예: Ctrl+N 새 작업) · 글자는 채팅 입력으로", id="key-hint")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -1476,7 +1478,7 @@ class ColidayApp(LayoutKeysMixin, App[None]):
         chat = self._chat_input
         if chat is None or not chat.is_attached:
             try:
-                chat = self._chat_input = self.screen_stack[0].query_one("#chat", Input)
+                chat = self._chat_input = self.screen_stack[0].query_one("#chat", MultiLineInput)
             except (NoMatches, IndexError):  # 아직 구성 전·종료 중
                 return "#chat"
         return chat
@@ -1613,7 +1615,7 @@ class ColidayApp(LayoutKeysMixin, App[None]):
         self._update_jobs_title()
         self.refresh_jobs()
         self._update_chat_hint()
-        chat = self.query_one("#chat", Input)
+        chat = self.query_one("#chat", MultiLineInput)
         if chat.value.strip():  # 글이 있으면 입력 칸의 안내(placeholder)가 보이지 않는다: 보낼 곳이 바뀐 것을 한 번 알린다
             name = self._scope_name(key)
             if self.selected_id is None and key == scopes.OTHER:
@@ -2322,7 +2324,7 @@ class ColidayApp(LayoutKeysMixin, App[None]):
         except NotARepoError:
             # 배포 폴더처럼 git 저장소가 아닌 곳: 막지 않고, 직접 고치게 되는 것을 알린 뒤 물어본다.
             def decided(yes: bool | None) -> None:
-                chat = self.query_one("#chat", Input)
+                chat = self.query_one("#chat", MultiLineInput)
                 if yes and self._start_job((prompt, directory, True, allow_env)) and chat.value.strip() == prompt.strip():
                     chat.value = ""
 
@@ -2415,7 +2417,7 @@ class ColidayApp(LayoutKeysMixin, App[None]):
         """메인 화면에서는 어디에 포커스가 있든 글자를 치면 채팅 입력으로 들어간다."""
         if len(self.screen_stack) > 1:
             return  # 대화 상자가 떠 있을 때는 그쪽 입력이다
-        chat = self.query_one("#chat", Input)
+        chat = self.query_one("#chat", MultiLineInput)
         table = self.query_one("#jobs", DataTable)
         if event.key == "escape" and (self.focused is chat or self.focused is self.query_one("#bundle", BundlePanel)):
             table.focus()
@@ -2427,7 +2429,7 @@ class ColidayApp(LayoutKeysMixin, App[None]):
             self._marked.clear()
             self.refresh_jobs()
             event.stop()
-        elif event.is_printable and event.character and not isinstance(self.focused, Input):
+        elif event.is_printable and event.character and not isinstance(self.focused, (Input, TextArea)):
             chat.focus()
             chat.insert_text_at_cursor(event.character)
             event.stop()
@@ -2435,10 +2437,22 @@ class ColidayApp(LayoutKeysMixin, App[None]):
     @on(DataTable.RowSelected, "#jobs")
     @_while_open
     def _on_job_chosen(self, event: DataTable.RowSelected) -> None:
-        self.query_one("#chat", Input).focus()
+        self.query_one("#chat", MultiLineInput).focus()
 
-    @on(Input.Submitted, "#chat")
-    def _chat_submitted(self, event: Input.Submitted) -> None:
+    def on_paste(self, event: events.Paste) -> None:
+        """메인 화면에서 입력칸이 아닌 곳에 포커스가 있을 때 붙여 넣으면 채팅 입력으로 넣는다 (글자 입력과 같다).
+
+        입력칸에 포커스가 있으면 그 칸이 먼저 받아 멈추므로 여기까지 오지 않는다. 대화 상자 위에서는 넘기지 않는다.
+        """
+        if len(self.screen_stack) > 1 or isinstance(self.focused, (Input, TextArea)):
+            return
+        chat = self.query_one("#chat", MultiLineInput)
+        chat.focus()
+        chat.paste_text(event.text)
+        event.stop()
+
+    @on(MultiLineInput.Submitted, "#chat")
+    def _chat_submitted(self, event: MultiLineInput.Submitted) -> None:
         prompt = event.value.strip()
         if not prompt:
             return
@@ -2475,7 +2489,7 @@ class ColidayApp(LayoutKeysMixin, App[None]):
         return True
 
     def _update_chat_hint(self) -> None:
-        chat = self.query_one("#chat", Input)
+        chat = self.query_one("#chat", MultiLineInput)
         if self.selected_id is None and self.scope == scopes.OTHER:
             hint = "기타에서는 새 작업을 시작할 수 없습니다 — 작업을 고르거나 프로젝트를 고르세요   ·   새 작업은 ctrl+n"
         elif self.selected_id is None:

@@ -1,4 +1,4 @@
-"""ImeInput 와 하드웨어 커서 맞추기 (작은 App, DB 없음).
+"""ImeInput·MultiLineInput 과 하드웨어 커서 맞추기 (작은 App, DB 없음).
 
 커서 기대값은 구현과 같은 공식으로 만들지 않는다: 화면에 **실제로 그려진 커서 칸**(render_line 에서 커서 스타일 세그먼트)을 찾는다.
 터미널은 조합 중인 한글을 하드웨어 커서(app.cursor_position) 자리에 그리므로 둘이 같아야 한다.
@@ -10,13 +10,17 @@ import pytest
 
 pytest.importorskip("textual")
 
+from textual import events  # noqa: E402
+from textual._xterm_parser import XTermParser  # noqa: E402
 from textual.app import App, ComposeResult  # noqa: E402
+from textual.binding import Binding  # noqa: E402
 from textual.containers import VerticalScroll  # noqa: E402
 from textual.geometry import Offset  # noqa: E402
 from textual.screen import ModalScreen  # noqa: E402
 from textual.widgets import Button, Input, Static, TextArea  # noqa: E402
 
-from coliday.textinput import ImeInput, cursor_target, sync_cursor  # noqa: E402
+from coliday.layoutkeys import LayoutKeysMixin  # noqa: E402
+from coliday.textinput import ImeInput, MultiLineInput, cursor_target, sync_cursor  # noqa: E402
 
 
 def drawn_cursor(widget: Input) -> Offset | None:
@@ -400,5 +404,275 @@ def test_비밀번호_칸에_한글이_넘쳐도_커서가_그려진_칸에_있�
             await pilot.press("home")
             await _settle(pilot)
             assert chat.scroll_x == 0 and app.cursor_position == drawn_cursor(chat)
+
+    _run(scenario())
+
+
+# ── MultiLineInput (여러 줄 입력: 채팅·새 작업 요청) ──────────────────
+
+def drawn_area_cursor(widget: TextArea) -> Offset | None:
+    """TextArea 의 보이는 모든 줄을 그려 커서 스타일이 칠해진 칸을 찾는다 (화면 좌표)."""
+    cursor = widget.get_component_rich_style("text-area--cursor")
+    region = widget.content_region
+    for y in range(region.height):
+        x = 0
+        for segment in widget.render_line(y):
+            style = segment.style
+            if (style is not None and not segment.control and style.bgcolor == cursor.bgcolor
+                    and style.color == cursor.color and style.reverse == cursor.reverse):
+                return Offset(region.x + x, region.y + y)
+            x += segment.cell_length
+    return None
+
+
+async def feed(pilot, raw: str) -> None:
+    """터미널이 보낸 바이트를 Textual 파서로 읽어 드라이버 경로로 넣는다 (실제 터미널 입력과 같은 경로)."""
+    app = pilot.app
+    keys = [event for event in XTermParser().feed(raw) if isinstance(event, events.Key)]
+    assert keys, raw
+    for key in keys:
+        key.set_sender(app)
+        app._driver.send_message(key)
+    await pilot.pause()
+    await pilot.pause()
+
+
+class MultiDemo(LayoutKeysMixin, App[None]):
+    CSS = "#chat, #chat:focus { border-left: none; border-right: none; }"
+    BINDINGS = [Binding("pageup", "page(-1)", show=False), Binding("pagedown", "page(1)", show=False)]
+
+    def __init__(self, blocks: int = 30) -> None:
+        super().__init__()
+        self._blocks = blocks
+        self.submitted: list[str] = []
+        self.pages: list[int] = []
+        self.fixes = 0
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="log"):
+            for i in range(self._blocks):
+                yield Static(f"줄 {i}\n" * 3)
+        yield ImeInput(id="other", select_on_focus=False)
+        yield MultiLineInput(id="chat")
+
+    def action_page(self, direction: int) -> None:
+        self.pages.append(direction)
+
+    def on_multi_line_input_submitted(self, event: MultiLineInput.Submitted) -> None:
+        assert event.control is event.input
+        self.submitted.append(event.value)
+
+    def post_display_hook(self) -> None:
+        if sync_cursor(self):
+            self.fixes += 1
+
+
+async def _focused_chat(app, pilot) -> MultiLineInput:
+    chat = app.query_one("#chat", MultiLineInput)
+    chat.focus()
+    await _settle(pilot)
+    return chat
+
+
+def test_여러_줄을_붙여_넣으면_모두_들어가고_보내지_않는다():
+    async def scenario():
+        app = MultiDemo()
+        async with app.run_test(size=(60, 24)) as pilot:
+            chat = await _focused_chat(app, pilot)
+            chat.post_message(events.Paste("첫 줄\r\n둘째 줄\r셋째 줄\n넷째 줄"))
+            await _settle(pilot)
+            assert chat.value == "첫 줄\n둘째 줄\n셋째 줄\n넷째 줄"
+            assert chat.cursor_location == (3, 4)  # 붙인 글 끝
+            assert app.submitted == []
+
+    _run(scenario())
+
+
+def test_붙여_넣은_글의_터미널_제어_문자는_걸러_낸다():
+    async def scenario():
+        app = MultiDemo()
+        async with app.run_test(size=(60, 24)) as pilot:
+            chat = await _focused_chat(app, pilot)
+            chat.post_message(events.Paste("가\x1b[2J나\x07다\u202e라\t마"))
+            await _settle(pilot)
+            value = chat.value
+            assert "\x1b" not in value and "\x07" not in value and "\u202e" not in value
+            assert value == "가␛[2J나다라\t마"
+
+    _run(scenario())
+
+
+def test_선택_영역이_있으면_붙인_글로_바꾼다():
+    async def scenario():
+        app = MultiDemo()
+        async with app.run_test(size=(60, 24)) as pilot:
+            chat = await _focused_chat(app, pilot)
+            chat.value = "앞 가운데 뒤"
+            await _settle(pilot)
+            chat.selection = ((0, 2), (0, 5))  # '가운데'
+            chat.post_message(events.Paste("하나\n둘"))
+            await _settle(pilot)
+            assert chat.value == "앞 하나\n둘 뒤"
+            assert chat.cursor_location == (1, 1)
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("raw", [
+    "\x1b[13;2u",  # kitty 프로토콜의 Shift+Enter
+    "\n",          # Ctrl+J
+    "\x1b[13;3u",  # kitty 프로토콜의 Alt(Option)+Enter
+    "\x1b[12627;5u",  # 한글 자판 상태의 Ctrl+ㅓ (= Ctrl+J)
+])
+def test_줄바꿈_키는_줄을_넣고_보내지_않는다(raw):
+    async def scenario():
+        app = MultiDemo()
+        async with app.run_test(size=(60, 24)) as pilot:
+            chat = await _focused_chat(app, pilot)
+            chat.insert_text_at_cursor("첫 줄")
+            await feed(pilot, raw)
+            chat.insert_text_at_cursor("둘째")
+            await _settle(pilot)
+            assert chat.value == "첫 줄\n둘째"
+            assert app.submitted == []
+
+    _run(scenario())
+
+
+def test_Enter_는_여러_줄_글을_한_번_보내고_줄을_넣지_않는다():
+    async def scenario():
+        app = MultiDemo()
+        async with app.run_test(size=(60, 24)) as pilot:
+            chat = await _focused_chat(app, pilot)
+            chat.post_message(events.Paste("하나\n둘"))
+            await _settle(pilot)
+            await feed(pilot, "\r")
+            assert app.submitted == ["하나\n둘"]
+            assert chat.value == "하나\n둘"  # 지우는 것은 받는 쪽 몫
+
+    _run(scenario())
+
+
+def test_PgUp_PgDn_은_입력칸이_먹지_않고_앱으로_넘긴다():
+    async def scenario():
+        app = MultiDemo()
+        async with app.run_test(size=(60, 24)) as pilot:
+            chat = await _focused_chat(app, pilot)
+            chat.post_message(events.Paste("\n".join(str(i) for i in range(20))))
+            await _settle(pilot)
+            location = chat.cursor_location
+            await pilot.press("pageup")
+            await pilot.press("pagedown")
+            await _settle(pilot)
+            assert app.pages == [-1, 1]
+            assert chat.cursor_location == location
+
+    _run(scenario())
+
+
+def test_긴_글은_최대_높이에서_멈추고_커서가_보이는_칸에_있다():
+    async def scenario():
+        app = MultiDemo()
+        async with app.run_test(size=(60, 24)) as pilot:
+            chat = await _focused_chat(app, pilot)
+            assert chat.outer_size.height == 3  # 빈 칸: 한 줄 + 위아래 테두리
+            chat.post_message(events.Paste("\n".join(f"{i}번째 줄 가나다" for i in range(30))))
+            await _settle(pilot)
+            await pilot.pause(0.1)
+            assert chat.outer_size.height == 8  # max-height
+            assert chat.scroll_y == chat.max_scroll_y > 0
+            drawn = drawn_area_cursor(chat)
+            assert drawn is not None and chat.content_region.contains(*drawn)
+            assert app.cursor_position == drawn
+            chat.value = ""
+            await _settle(pilot)
+            assert chat.outer_size.height == 3  # 비우면 다시 줄어든다
+
+    _run(scenario())
+
+
+def test_같은_줄_한글_입력은_화면_전체_레이아웃을_부르지_않는다():
+    async def scenario():
+        app = MultiDemo(blocks=60)
+        async with app.run_test(size=(80, 24)) as pilot:
+            chat = await _focused_chat(app, pilot)
+            calls = _full_layouts(app.screen)
+            for ch in "가나다라마바사아자차카타파하":
+                await pilot.press(ch)
+            await _settle(pilot)
+            assert chat.value == "가나다라마바사아자차카타파하"
+            assert [c for c in calls if not c] == []
+            assert app.cursor_position == drawn_area_cursor(chat)
+
+    _run(scenario())
+
+
+def test_여러_줄_입력칸의_커서는_깜빡이지_않는다():
+    async def scenario():
+        app = MultiDemo()
+        async with app.run_test(size=(60, 24)) as pilot:
+            chat = await _focused_chat(app, pilot)
+            chat.insert_text_at_cursor("한글")
+            seen = set()
+            for _ in range(8):
+                await pilot.pause(0.15)
+                seen.add(drawn_area_cursor(chat) is not None)
+            assert seen == {True}
+            assert chat.cursor_blink is False
+
+    _run(scenario())
+
+
+def test_포커스_밖에서_값을_바꿔도_하드웨어_커서는_포커스_칸에_남는다():
+    async def scenario():
+        app = MultiDemo()
+        async with app.run_test(size=(60, 24)) as pilot:
+            other = app.query_one("#other", ImeInput)
+            other.focus()
+            other.insert_text_at_cursor("다른 칸")
+            await _settle(pilot)
+            on_other = drawn_cursor(other)
+            assert app.cursor_position == on_other
+            chat = app.query_one("#chat", MultiLineInput)
+            chat.value = "포커스 밖\n여러 줄"  # 기본 TextArea 는 여기서 커서를 자기 쪽으로 옮긴다
+            assert app.cursor_position == on_other  # 렌더 전부터 (sync_cursor 에 기대지 않는다)
+            await _settle(pilot)
+            assert other.has_focus
+            assert app.cursor_position == drawn_cursor(other)  # 채팅 칸이 두 줄로 자라 위 칸이 한 줄 올라갔다
+
+    _run(scenario())
+
+
+def test_창_크기를_바꿔도_여러_줄_입력칸의_커서가_따라간다():
+    async def scenario():
+        app = MultiDemo()
+        async with app.run_test(size=(60, 24)) as pilot:
+            chat = await _focused_chat(app, pilot)
+            chat.insert_text_at_cursor("가" * 50)
+            await _settle(pilot)
+            before = app.cursor_position
+            await pilot.resize_terminal(40, 20)
+            await _settle(pilot)
+            await pilot.pause(0.2)
+            drawn = drawn_area_cursor(chat)
+            assert drawn is not None and app.cursor_position == drawn
+            assert app.cursor_position != before
+
+    _run(scenario())
+
+
+def test_value_를_넣으면_커서는_글_끝에_있다():
+    async def scenario():
+        app = MultiDemo()
+        async with app.run_test(size=(60, 24)) as pilot:
+            chat = await _focused_chat(app, pilot)
+            chat.value = "하나\n둘셋"
+            await _settle(pilot)
+            assert chat.cursor_location == (1, 2)
+            assert app.cursor_position == drawn_area_cursor(chat)
+            chat.insert_text_at_cursor("넷")
+            assert chat.value == "하나\n둘셋넷"
+            chat.clear()
+            assert chat.value == ""
 
     _run(scenario())
