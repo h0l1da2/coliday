@@ -1720,6 +1720,15 @@ def test_리뷰_반복_상한은_팀장_지시문을_고쳐_써도_늘_한_번�
         assert lead.count("## 실패한 작업 정리") == 1
 
 
+def test_실패한_테스트를_그대로_다시_돌리는_것은_한_번만_하라고_팀장과_팀원에게_지시한다():
+    agents = {"coder": {"description": "구현", "prompt": "너는 구현 담당이다."}}
+    member = team.resolve_agents(agents, team.Models())["coder"]["prompt"]
+    for text in (team.lead_prompt(), team.codex_lead_prompt({}, "coliday _agent 1"), member):
+        assert f"그대로 다시 돌리는 것은 {team.MAX_TEST_RERUNS}번만 한다" in text
+        assert "다시 돌렸더니 통과하면" in text and "그냥 통과로 보고하지 않" in text
+    assert team.MAX_TEST_RERUNS == 1
+
+
 def test_재작업과_재리뷰는_하던_팀원에게_이어서_맡기라고_지시한다():
     claude_only = {"coder": {"description": "구현"}, "reviewer": {"description": "리뷰", "model": "sonnet"}}
     with_codex = {**claude_only, "codex-coder": {"description": "Codex 구현", "model": "codex:gpt-x"}}
