@@ -1720,6 +1720,26 @@ def test_리뷰_반복_상한은_팀장_지시문을_고쳐_써도_늘_한_번�
         assert lead.count("## 실패한 작업 정리") == 1
 
 
+def test_작은_수정과_테스트_분담_규칙은_팀장_지시문을_고쳐_써도_늘_한_번만_붙는다():
+    custom = "너는 팀장이다.\n\n{team}\n\n## 작은 수정과 테스트 분담\n옛 규칙: 작은 수정도 설계부터 한다.\n"
+    for lead in (team.lead_prompt(3, None, template=custom), team.lead_prompt(),
+                 team.codex_lead_prompt({}, "coliday _agent 1", template=custom)):
+        assert lead.count("## 작은 수정과 테스트 분담") == 1 and "옛 규칙" not in lead
+        assert "설계 담당에게 맡기지 않고 바로 구현 담당에게" in lead
+        assert "[P0]·[P1] 만 지적하라" in lead and "[P2] 이하는 재작업하지 않고" in lead
+        assert "구현 담당은 바꾼 코드와 직접 관련된 테스트만" in lead and "리뷰 담당은 테스트·빌드를 돌리지 않고" in lead
+        # 다른 늘 붙는 절도 그대로 남는다
+        assert lead.count("## 리뷰 반복 상한") == 1 and lead.count("## 실패한 작업 정리") == 1
+
+
+def test_기본_구현_담당은_관련_테스트만_리뷰_담당은_테스트를_돌리지_않는다():
+    agents = team.DEFAULT_AGENTS
+    for role in ("coder", "codex-coder"):
+        assert "직접 관련된 것" in agents[role]["prompt"] and "검증 담당이 돌리므로 실행하지 않는다" in agents[role]["prompt"]
+    assert "테스트·빌드는 실행하지 않는다" in agents["reviewer"]["prompt"]
+    assert "빌드, 테스트를 실행한다" in agents["verifier"]["prompt"]  # 전체 검사는 검증 담당이 맡는다
+
+
 def test_실패한_테스트를_그대로_다시_돌리는_것은_한_번만_하라고_팀장과_팀원에게_지시한다():
     agents = {"coder": {"description": "구현", "prompt": "너는 구현 담당이다."}}
     member = team.resolve_agents(agents, team.Models())["coder"]["prompt"]

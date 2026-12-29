@@ -22,7 +22,7 @@ from coliday.store import RESULT, Store
 
 
 _CLAUDE_BG_WAIT_ENV = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
-_CLAUDE_BG_WAIT_DEFAULT_MS = "3600000"
+_CLAUDE_BG_WAIT_DEFAULT_MS = "10800000"  # 3시간: 이어 맡긴 팀원의 긴 재작업(빌드·테스트 여러 번)이 중간에 끊기지 않게
 _CLAUDE_BG_WAIT_WARNING = re.compile(
     rb"Background tasks still running .+? after the last turn \(.*\); stopping them\. "
     rb"Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely\."

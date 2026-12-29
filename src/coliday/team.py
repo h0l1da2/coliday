@@ -74,6 +74,16 @@ _LEAD_TEMPLATE = """\
 - 남은 문제, 가정한 내용
 """
 
+# 같은 테스트를 구현·검증·리뷰 담당이 저마다 전부 돌려 작업이 길어지던 것을 나눈다: 전체는 검증 담당만 돌린다.
+_CODER_TEST_SCOPE = (
+    "테스트는 바꾼 코드와 직접 관련된 것(고친 클래스·모듈의 테스트, 새로 쓴 테스트)만 골라 실행한다. "
+    "전체 테스트·통합테스트 전체·전체 빌드 검사는 검증 담당이 돌리므로 실행하지 않는다 (명세가 따로 요구하면 따른다).\n"
+)
+_REVIEWER_TEST_SCOPE = (
+    "테스트·빌드는 실행하지 않는다 (검증 담당이 돌린다). 코드를 읽어 리뷰하고, 팀장이 검증 결과를 주면 그것을 참고한다. "
+    "실행해 봐야만 가릴 수 있는 의심은 질문으로 적고 어떤 테스트로 확인하면 되는지 쓴다."
+)
+
 DEFAULT_AGENTS: dict[str, dict] = {
     "architect": {
         "description": "요구사항을 받아 프로젝트 구조에 맞는 설계안을 만든다. 구현 전에 사용.",
@@ -89,7 +99,8 @@ DEFAULT_AGENTS: dict[str, dict] = {
         "prompt": "너는 시니어 개발자다.\n"
         + _PROJECT_CONTEXT
         + "\n명세 범위만 구현하고 관련 테스트를 작성·실행한다. git commit 은 하지 않는다.\n"
-        "보고: 변경 파일 목록, 실행한 테스트와 실제 결과, 남은 문제.",
+        + _CODER_TEST_SCOPE
+        + "보고: 변경 파일 목록, 실행한 테스트와 실제 결과, 남은 문제.",
         "tools": ["Read", "Grep", "Glob", "Edit", "Write", "Bash"],
     },
     "codex-coder": {
@@ -97,7 +108,8 @@ DEFAULT_AGENTS: dict[str, dict] = {
         "prompt": "너는 시니어 개발자다.\n"
         + _PROJECT_CONTEXT
         + "\n명세 범위만 구현하고 관련 테스트를 작성·실행한다. git commit 은 하지 않는다.\n"
-        "보고: 변경 파일 목록, 실행한 테스트와 실제 결과, 남은 문제.",
+        + _CODER_TEST_SCOPE
+        + "보고: 변경 파일 목록, 실행한 테스트와 실제 결과, 남은 문제.",
         "tools": ["Read", "Grep", "Glob", "Edit", "Write", "Bash"],
         "model": "codex",
     },
@@ -108,7 +120,8 @@ DEFAULT_AGENTS: dict[str, dict] = {
         + "\n`git diff` 와 `git status` 로 변경을 확인하고 호출부·데이터 흐름·테스트까지 추적한다.\n"
         "발견사항은 한 항목에 한 문제만, 심각도([P0] 보안·데이터 손실, [P1] 주요 기능 실패, "
         "[P2] 특정 조건 오류·회귀, [P3] 개선)와 파일:라인, 발생 조건, 영향, 수정 방향을 한국어로 적는다.\n"
-        "확실하지 않으면 질문으로 구분한다. 문제가 없으면 검토 범위를 요약한다.",
+        "확실하지 않으면 질문으로 구분한다. 문제가 없으면 검토 범위를 요약한다.\n"
+        + _REVIEWER_TEST_SCOPE,
         "tools": ["Read", "Grep", "Glob", "Bash"],
         "model": "opus",
     },
@@ -145,6 +158,23 @@ _LEAD_REVIEW_RULE = f"""\
   리뷰할 범위가 여럿이어도 한 차례에는 리뷰 담당을 한 번만 불러 한꺼번에 맡긴다.
 - 리뷰에서 재작업할 문제가 나오면 검증 담당이 아직 돌고 있어도 기다리지 말고 바로 재작업을 맡긴다.
   그 검증 결과는 재작업 뒤의 재검증으로 대신하므로 기다리지 않는다. 검증 결과가 먼저 오면 그것도 재작업에 넘긴다.
+"""
+
+_LIGHT_HEADING = "## 작은 수정과 테스트 분담"
+# 팀장 지시문 뒤에 늘 붙는다. 한 줄짜리 수정도 설계·전체 리뷰를 거치고, 같은 테스트를 팀원마다 다시 돌려 느려지던 것을 줄인다.
+_LEAD_LIGHT_RULE = f"""\
+
+{_LIGHT_HEADING}
+작은 수정: 바꿀 파일이 3개 이하로 예상되고, 새 기능이 아니라 기존 동작의 국소적인 수정(버그 한 곳, 값·문구·조건 변경 등)이며,
+공개 API·DB 스키마·설정·보안·권한을 건드리지 않는 수정. 하나라도 어긋나거나 애매하면 작은 수정이 아니다.
+- 작은 수정은 설계 담당에게 맡기지 않고 바로 구현 담당에게 맡긴다. 명세에 고칠 위치와 기대 동작을 적는다.
+- 작은 수정의 리뷰는 간단히 한다: 리뷰 담당에게 "작은 수정이다. 변경 diff 와 직접 호출부만 보고 [P0]·[P1] 만 지적하라"고 맡긴다.
+  재작업은 [P0]·[P1] 이 나왔을 때만 맡기고, 재작업은 1차례까지만 한다. [P2] 이하는 재작업하지 않고 최종 보고의 "남은 문제"에 적는다.
+- 위 지시문이 작은 수정을 이보다 더 가볍게 처리하라고 하면(예: 리뷰 생략) 그 지시를 따른다.
+테스트 분담 (작업 크기와 상관없이):
+- 구현 담당은 바꾼 코드와 직접 관련된 테스트만 돌린다. 전체 테스트·통합테스트 전체는 검증 담당만 돌린다.
+- 리뷰 담당은 테스트·빌드를 돌리지 않고 코드를 읽어 리뷰한다. 이미 받은 검증 결과가 있으면(재리뷰 등) 리뷰 명세에 그 요약을 넣는다.
+- 명세에 "전체 테스트를 돌려라"처럼 이 분담과 다른 지시를 넣지 않는다 (사용자가 요청한 경우는 예외).
 """
 
 # 팀장 지시문 뒤에 늘 붙는다 (사용자가 지시문을 고쳐 써도 빠지지 않는다. 팀원의 '실패했을 때' 규칙과 짝이다).
@@ -228,8 +258,9 @@ def _render_lead(template: str | None, section: str, max_attempts: int, artifact
     if TEAM_PLACEHOLDER not in text:  # 자리를 지운 지시문에도 팀원 목록은 넣는다 (없으면 맡길 방법을 모른다)
         text += f"\n{TEAM_PLACEHOLDER}\n"
     # 예전 기본 지시문을 고쳐 쓴 것에는 옛 규칙이 들어 있다: 빼고 지금 규칙을 붙인다
-    text = _without_section(_without_section(text, _REVIEW_HEADING), _FAILURE_HEADING)
-    text += _LEAD_REVIEW_RULE + _LEAD_FAILURE_RULE
+    for heading in (_REVIEW_HEADING, _FAILURE_HEADING, _LIGHT_HEADING):
+        text = _without_section(text, heading)
+    text += _LEAD_REVIEW_RULE + _LEAD_LIGHT_RULE + _LEAD_FAILURE_RULE
     text = text.replace(_N, str(max_attempts)).replace(TEAM_PLACEHOLDER, section.strip())
     return text + _LEAD_ARTIFACTS_RULE.replace("{artifacts}", artifacts) if artifacts else text
 

@@ -93,7 +93,7 @@ def test_fake_cli_records_under_fixture_path_from_another_cwd(setup):
 @pytest.mark.parametrize(
     ("model", "explicit", "expected"),
     [
-        (None, None, "3600000"),
+        (None, None, "10800000"),
         (None, "0", "0"),
         (None, "900000", "900000"),
         ("codex", None, None),
@@ -127,7 +127,7 @@ def test_lead_preserves_agent_env(setup, monkeypatch, configured):
     assert worker.run_job(cfg, store, job.id) == 0
     call = json.loads((workdir / "call.json").read_text())
     assert call["java_options"] == "-Djava.awt.headless=true"
-    assert call["wait_ms"] == (configured or "3600000")
+    assert call["wait_ms"] == (configured or "10800000")
     assert agent_env.get(WAIT_ENV) == configured
 
 
