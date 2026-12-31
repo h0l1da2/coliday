@@ -7,6 +7,17 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+# Claude 를 띄울 때 첫 요청 컨텍스트를 줄이는 옵션: 플러그인·사용자 MCP 서버, 스킬·슬래시 명령, 안 쓰는 도구를 끈다.
+# 서브에이전트(Agent), SendMessage, Bash·Read·Edit·Write, Monitor·TaskStop, ToolSearch 는 그대로 둔다.
+# --disallowedTools 는 뒤 인자를 이어 받는 옵션이라 값을 쉼표로 이은 인자 하나로 주고, 뒤에는 늘 다른 옵션이 오게 둔다.
+LEAN_CLAUDE_ARGS = [
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--disallowedTools",
+    "CronCreate,CronDelete,CronList,DesignSync,EnterWorktree,ExitWorktree,NotebookEdit,PublishPlugin,"
+    "PushNotification,RemoteTrigger,ScheduleWakeup,ShareOnboardingGuide,Workflow,McpTaskCheck",
+]
+
 
 @dataclass(frozen=True)
 class Config:
@@ -16,6 +27,7 @@ class Config:
     codex_bin: str = "codex"
     max_attempts: int = 5  # 실패한 작업을 처음 포함해 몇 번까지 시도할지 (팀장·팀원 지침에 들어간다)
     open_bin: str = "open"  # 폴더를 파일 탐색기로 여는 명령
+    lean_claude: bool = True  # Claude 를 LEAN_CLAUDE_ARGS 로 띄운다 (COLIDAY_CLAUDE_EXTRAS=1 이면 끈다)
 
     @property
     def db_path(self) -> Path:
@@ -74,6 +86,8 @@ def load() -> Config:
         codex_bin=os.environ.get("COLIDAY_CODEX_BIN", "codex"),
         max_attempts=_max_attempts(os.environ.get("COLIDAY_MAX_ATTEMPTS")),
         open_bin=os.environ.get("COLIDAY_OPEN_BIN") or ("open" if sys.platform == "darwin" else "xdg-open"),
+        # 프로젝트 .mcp.json·스킬·슬래시 명령이 필요한 사용자는 1 로 켜 둔다.
+        lean_claude=os.environ.get("COLIDAY_CLAUDE_EXTRAS") != "1",
     )
 
 

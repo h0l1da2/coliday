@@ -27,7 +27,7 @@ from pathlib import Path
 
 from coliday import team
 from coliday.guard import EnvGuard
-from coliday.config import Config
+from coliday.config import LEAN_CLAUDE_ARGS, Config
 from coliday import review_gate
 from coliday.events import LEAD, CodexTranslator, Translator
 from coliday.store import Job, Store
@@ -258,6 +258,8 @@ def run_member(
             "--append-system-prompt", prompt, "-n", f"coliday#{job.id}:{role}",
             "--add-dir", str(cfg.artifacts_dir(job.id)),
         ]
+        if cfg.lean_claude:  # 팀장과 같이 MCP·스킬·안 쓰는 도구를 끈다 (--resume 은 맨 뒤에 둔다)
+            cmd += LEAN_CLAUDE_ARGS
         if isinstance(model, str) and model:
             cmd += ["--model", model]
         if isinstance(spec.get("tools"), list):

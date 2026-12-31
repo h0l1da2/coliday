@@ -1749,13 +1749,102 @@ def test_실패한_테스트를_그대로_다시_돌리는_것은_한_번만_하
     assert team.MAX_TEST_RERUNS == 1
 
 
+def test_모든_팀원에게_읽기_규칙을_붙이고_리뷰_규칙은_역할에_따라_붙인다():
+    read = "## 파일과 출력은 필요한 만큼만 읽는다"
+    no_self = "자기 변경을 따로 리뷰하거나"
+    review = "## 리뷰 담당 규칙"
+    resolved = team.resolve_agents(team.DEFAULT_AGENTS, team.Models(), 4, "/art")
+    for name, spec in resolved.items():
+        prompt = spec["prompt"]
+        assert prompt.count(read) == 1, name
+        assert (no_self in prompt) == (name in ("coder", "codex-coder")), name
+        assert (review in prompt) == ("review" in name), name
+    # 순서: 역할 prompt → 읽기 규칙 → 리뷰 관련 규칙 → 실패했을 때 → 결과물
+    coder = resolved["coder"]["prompt"]
+    assert coder.index("너는 시니어 개발자다") < coder.index(read) < coder.index(no_self) \
+        < coder.index("## 실패했을 때") < coder.index("## 화면 작업의 결과물")
+    reviewer = resolved["reviewer"]["prompt"]
+    assert reviewer.index(read) < reviewer.index(review) < reviewer.index("## 실패했을 때")
+
+    # team.json 으로 prompt 를 덮어써도 빠지지 않는다. tools 가 없으면 쓸 수 있는 팀원으로 본다
+    custom = {
+        "coder": {"description": "구현", "prompt": "내 구현 지침"},
+        "reviewer": {"description": "리뷰", "prompt": "내 리뷰 지침", "tools": ["Read", "Bash"]},
+        "Code-Reviewer2": {"description": "리뷰", "prompt": "또 다른 리뷰"},
+        "planner": {"description": "설계", "prompt": "설계", "tools": ["Read", "Grep"]},
+    }
+    out = team.resolve_agents(custom, team.Models())
+    assert all(read in spec["prompt"] for spec in out.values())
+    assert out["coder"]["prompt"].startswith("내 구현 지침") and no_self in out["coder"]["prompt"]
+    assert review in out["reviewer"]["prompt"] and no_self not in out["reviewer"]["prompt"]
+    assert review in out["Code-Reviewer2"]["prompt"] and no_self not in out["Code-Reviewer2"]["prompt"]
+    assert review not in out["planner"]["prompt"] and no_self not in out["planner"]["prompt"]
+
+
+def test_리뷰어_지침은_diff_를_파일별로_보게_하고_같은_안내를_두_번_넣지_않는다():
+    base = team.DEFAULT_AGENTS["reviewer"]["prompt"]
+    assert "호출부·데이터 흐름·테스트까지 추적한다" in base and "테스트·빌드는 실행하지 않는다" in base
+    assert "`git diff -- <파일>`" not in base  # diff 안내는 리뷰 담당 규칙 쪽에만 둔다
+    prompt = team.resolve_agents(team.DEFAULT_AGENTS, team.Models())["reviewer"]["prompt"]
+    for sentence in ("`git diff --stat`", "`git diff -- <파일>`", "전체 `git diff` 를 한 번에 출력하지 않는다", "검증 담당이 돌린다."):
+        assert prompt.count(sentence) == 1, sentence
+    assert "coliday 가 이런 명령을 막는다" not in prompt
+
+
+def test_검증_담당이_없는_팀에서는_리뷰_담당의_빌드_금지를_풀고_diff_안내는_남긴다():
+    assert team.has_verifier(team.DEFAULT_AGENTS)
+    assert team.has_verifier({"QA-Verify": {}}) and not team.has_verifier({"coder": {}, "reviewer": {}})
+    assert not team.has_verifier({})
+    no_build = "빌드·테스트·린트(gradlew"
+    agents = {"coder": {"description": "구현", "prompt": "구현"},
+              "reviewer": {"description": "리뷰", "prompt": "리뷰", "tools": ["Read", "Bash"]}}
+    prompt = team.resolve_agents(agents, team.Models())["reviewer"]["prompt"]
+    assert "## 리뷰 담당 규칙" in prompt and no_build not in prompt
+    assert "`git diff -- <파일>`" in prompt and "재리뷰(이어 맡긴 메시지)" in prompt
+    with_verifier = {**agents, "verifier": {"description": "검증", "prompt": "검증"}}
+    assert no_build in team.resolve_agents(with_verifier, team.Models())["reviewer"]["prompt"]
+    assert "검증 담당이 없는 팀이면 전체 테스트는 구현 담당에게 맡긴다" in team.lead_prompt()
+
+
+def test_tools_가_빈_목록인_팀원은_쓸_수_없는_팀원으로_본다():
+    no_self = "자기 변경을 따로 리뷰하거나"
+    out = team.resolve_agents({"a": {"prompt": "p", "tools": []}, "b": {"prompt": "p"},
+                               "c": {"prompt": "p", "tools": ["Write"]}}, team.Models())
+    assert no_self not in out["a"]["prompt"] and no_self in out["b"]["prompt"] and no_self in out["c"]["prompt"]
+
+
+def test_팀장_지시문에_읽기_규칙이_정확히_한_번_들어간다():
+    heading = "## 파일과 출력 아껴 읽기"
+    old = "옛 지시문\n\n## 파일과 출력 아껴 읽기\n옛 규칙 문장\n\n## 다른 절\n본문\n"
+    for text in (
+        team.lead_prompt(),
+        team.lead_prompt(template=old),
+        team.codex_lead_prompt({}, "coliday _agent 1"),
+        team.codex_lead_prompt({}, "coliday _agent 1", template=old),
+    ):
+        assert text.count(heading) == 1
+        assert "팀장이 따로 전체 diff 를 다시 리뷰하지 않는다" in text and "옛 규칙 문장" not in text
+    assert "## 다른 절" in team.lead_prompt(template=old)
+
+
+def test_읽기_규칙은_Codex_팀원_스크립트에만_있고_래퍼에는_없다():
+    read = "## 파일과 출력은 필요한 만큼만 읽는다"
+    agents = {"codex-coder": {"description": "Codex 구현", "prompt": "구현", "tools": ["Edit"], "model": "codex"}}
+    resolved = team.resolve_agents(agents, team.Models())
+    wrapper = team.claude_agents(resolved, {"codex-coder": "/h/codex/1-codex-coder"}, "/h/tasks")["codex-coder"]["prompt"]
+    assert read not in wrapper and "자기 변경을 따로 리뷰하거나" not in wrapper
+    _, script = team.codex_runners(resolved)["codex-coder"]
+    assert read in script and "자기 변경을 따로 리뷰하거나" in script
+
+
 def test_재작업과_재리뷰는_하던_팀원에게_이어서_맡기라고_지시한다():
     claude_only = {"coder": {"description": "구현"}, "reviewer": {"description": "리뷰", "model": "sonnet"}}
     with_codex = {**claude_only, "codex-coder": {"description": "Codex 구현", "model": "codex:gpt-x"}}
     for lead in (team.lead_prompt(3, None, with_codex), team.lead_prompt(3, None, with_codex, "한 줄짜리 지시문")):
         assert "## 재작업·재리뷰는 하던 팀원에게" in lead and "SendMessage(to: agentId)" in lead
-        assert "바뀐 파일(git status --short, git diff 로 확인)은 다시 읽어라" in lead
+        assert "git status --short, git diff --stat 으로 바뀐 파일을 확인하고 필요한 파일만 다시 읽어라" in lead
         assert "리뷰 담당에게 보내는 SendMessage 도 리뷰 횟수에 센다" in lead
+        assert "메시지에 지난 지적 목록(심각도, 파일:라인)을 넣는다" in lead
         assert "codex 명세: <경로>" in lead and "이어서: <그 경로>" in lead and "(codex-coder)" in lead
     plain = team.lead_prompt(3, None, claude_only)
     assert "SendMessage(to: agentId)" in plain and "codex 명세:" not in plain   # Codex 팀원이 없으면 그 안내는 뺀다
@@ -1763,7 +1852,7 @@ def test_재작업과_재리뷰는_하던_팀원에게_이어서_맡기라고_�
     codex_lead = team.codex_lead_prompt(claude_only, "py -m coliday _agent /rpc", template="한 줄짜리 지시문")
     assert "py -m coliday _agent /rpc <역할> --continue <이름표> <<'COLIDAY_TASK'" in codex_lead
     assert "[팀원 세션: <이름표>]" in codex_lead and "새로 시작함" in codex_lead
-    assert "바뀐 파일(git status --short, git diff 로 확인)은 다시 읽어라" in codex_lead
+    assert "git status --short, git diff --stat 으로 바뀐 파일을 확인하고 필요한 파일만 다시 읽어라" in codex_lead
     # 가짜 codex 는 첫 번째 `<역할>` 줄을 맡기는 명령으로 쓴다: 새로 맡기는 줄이 먼저 나와야 한다
     assert codex_lead.index("_agent /rpc <역할> <<'COLIDAY_TASK'") < codex_lead.index("--continue <이름표>")
     assert "SendMessage" not in codex_lead

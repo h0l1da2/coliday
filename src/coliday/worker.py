@@ -16,7 +16,7 @@ from pathlib import Path
 
 from coliday import guard, hooks, members, remote, review_gate, team, topics
 from coliday.jobs import one_line, organize as jobs_organize
-from coliday.config import Config
+from coliday.config import LEAN_CLAUDE_ARGS, Config
 from coliday.events import LEAD, CodexTranslator, Translator
 from coliday.store import RESULT, Store
 
@@ -51,6 +51,8 @@ def build_command(
         "-n", f"coliday#{job_id}",
         "--add-dir", artifacts,  # 작업 디렉토리 밖이지만 결과물은 쓸 수 있게 한다
     ]
+    if cfg.lean_claude:  # 첫 --add-dir(결과물 폴더) 뒤, 이어 받는 옵션(--allowedTools)보다 앞
+        cmd += LEAN_CLAUDE_ARGS
     if model:
         cmd += ["--model", model]
     if resume:
@@ -194,7 +196,10 @@ def _run_turn(cfg: Config, store: Store, job_id: int) -> int | None:
             ))
         # 리뷰 상한과 Codex 래퍼의 명령 제한은 .env 를 허용한 작업에도 건다 (hooks.py)
         hooks_config = job_dir / "hooks.json"
-        hooks.write_config(hooks_config, review_counter=review_counter, wrappers=runners, tasks_dir=tasks_dir)
+        hooks.write_config(
+            hooks_config, review_counter=review_counter, wrappers=runners, tasks_dir=tasks_dir,
+            block_review_builds=team.has_verifier(resolved),
+        )
         settings_obj |= hooks.claude_hooks(hooks_config)
         settings = json.dumps(settings_obj, ensure_ascii=False)
         agents_json = json.dumps(team.claude_agents(resolved, runners, tasks_dir), ensure_ascii=False, indent=2)

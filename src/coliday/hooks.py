@@ -9,6 +9,7 @@
 - Bash: Codex 래퍼(Codex 로 일하는 팀원을 대신 실행하는 Claude 팀원)는 정해진 명령만 실행할 수 있다.
   래퍼가 백그라운드로 넘어간 Codex 를 `pgrep -f <경로>` + sleep 반복문으로 기다리다, 그 경로가 팀장과 반복문 자신의
   명령줄에도 들어 있어 영원히 끝나지 않은 일이 있었다. 래퍼가 할 일은 정해져 있으니 허용 목록 밖은 모두 막는다.
+  검증 담당이 있으면 래퍼가 아닌 리뷰 담당은 빌드·테스트 명령을 검증 담당에게 맡긴다.
 
 훅 명령은 `python -m coliday.hooks <설정 파일>` 이다. 설정 파일(작업 폴더의 hooks.json)에는 카운터 경로, 래퍼 역할과
 실행 파일, 작업 명세 폴더가 들어 있다. 훅 입력의 agent_type 은 그 Bash 를 실행한 팀원 이름이다 (팀장이면 없다).
@@ -35,6 +36,7 @@ _SHELL_META = set(";&|<>`$\n\\(){}*?")  # 명령을 잇거나 바꿔 치는 글�
 
 def write_config(
     path: Path, *, review_counter: Path, wrappers: dict[str, str], tasks_dir: str, agent_roles: Path | None = None,
+    block_review_builds: bool = False,
 ) -> None:
     """wrappers 는 {래퍼 역할: 그 역할의 Codex 실행 파일 경로} 다.
 
@@ -43,7 +45,8 @@ def write_config(
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     roles = agent_roles if agent_roles is not None else review_counter.with_name("agent-roles.json")
-    data = {"review_counter": str(review_counter), "wrappers": wrappers, "tasks_dir": tasks_dir, "agent_roles": str(roles)}
+    data = {"review_counter": str(review_counter), "wrappers": wrappers, "tasks_dir": tasks_dir,
+            "agent_roles": str(roles), "block_review_builds": block_review_builds}
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
@@ -148,6 +151,94 @@ def _allowed(command: str, runner: str, tasks_prefix: str) -> bool:
     return False
 
 
+_REVIEW_BUILD_RE = re.compile(
+    r"(?:gradlew|mvnw|gradle|mvn|pytest|tox|nox|make"
+    r"|(?:cargo|go) (?:build|test|vet)|cargo check"
+    r"|(?:npm|pnpm|yarn|bun)(?: run)? (?:test|build|lint|check|verify)"
+    r"|python3? -m (?:pytest|unittest|tox)"
+    r"|npx (?:jest|vitest|tsc|playwright))\b"
+)
+
+
+def _is_build_command(words: list[str]) -> bool:
+    i = 0
+    while i < len(words):
+        head = os.path.basename(words[i])
+        if head in ("env", "time", "nohup") or re.match(r"[A-Za-z_]\w*=", words[i]):
+            i += 1
+        elif head in ("uv", "poetry") and words[i + 1:i + 2] == ["run"]:
+            i += 2
+        elif head == "timeout" and i + 1 < len(words) and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", words[i + 1]):
+            i += 2
+        else:
+            return bool(_REVIEW_BUILD_RE.match(" ".join([head, *words[i + 1:i + 3]])))
+    return False
+
+
+def _command_end(lines: list[str], start: int) -> int:
+    """따옴표 밖에서 끝나는 첫 줄 다음 위치. 끝까지 닫히지 않으면 기존처럼 한 줄씩 판정한다."""
+    quote = None
+    for i in range(start, len(lines)):
+        escaped = False
+        for char in lines[i]:
+            if escaped:
+                escaped = False
+            elif char == "\\" and quote != "'":
+                escaped = True
+            elif char == quote:
+                quote = None
+            elif quote is None and char in ("'", '"'):
+                quote = char
+        if quote is None:
+            return i + 1
+    return start + 1
+
+
+def reviewer_build_reason(command: str) -> str | None:
+    """각 명령의 앞부분만 검사해 검색어나 파일명에 든 빌드 도구 이름은 허용한다."""
+    heredoc = None
+    strip_tabs = False
+    lines = command.splitlines()
+    start = 0
+    while start < len(lines):
+        if heredoc is not None:
+            line = lines[start]
+            start += 1
+            if (line.lstrip("\t") if strip_tabs else line) == heredoc:
+                heredoc = None
+            continue
+        end = _command_end(lines, start)
+        line = "\n".join(lines[start:end])
+        start = end
+        # 따옴표 안의 구분자(예: grep 'gradle|make')는 인자로 유지한다.
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|<")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            # 짝이 맞지 않는 따옴표가 있어도 명령 앞부분은 검사한다.
+            tokens = re.sub(r"([;&|]+|<<)", r" \1 ", line).split()
+        words = []
+        for i, word in enumerate([*tokens, ";"]):
+            if word == "<<" and i + 1 < len(tokens):
+                delimiter = tokens[i + 1]
+                strip_tabs = delimiter.startswith("-")
+                if delimiter == "-" and i + 2 < len(tokens):
+                    delimiter = tokens[i + 2]
+                heredoc = delimiter.removeprefix("-")
+            if not re.fullmatch(r"[;&|]+", word):
+                words.append(word)
+                continue
+            if _is_build_command(words):
+                return (
+                    "coliday: 리뷰 담당은 빌드·테스트를 실행하지 않습니다 (검증 담당이 돌립니다). "
+                    "코드를 읽어 리뷰하고, 실행해야 가릴 수 있는 의심은 질문으로 적으세요."
+                )
+            words.clear()
+    return None
+
+
 def _send_target(config: dict, tool_input: dict) -> str:
     """SendMessage 를 받는 팀원의 역할. 기록이 없으면 to 그대로 (이름에 review 가 들면 리뷰 담당으로 센다)."""
     to = str(tool_input.get("to") or tool_input.get("recipient") or "")
@@ -183,9 +274,13 @@ def decide(config: dict, data: dict) -> str | None:
         # 다시 맡기면 그 Agent 가 센다 (여기서 세면 재리뷰 한 번이 두 번으로 세어진다).
         return review_gate.take(Path(config["review_counter"]), _send_target(config, tool_input), consume=False)
     if tool == "Bash":
-        runner = (config.get("wrappers") or {}).get(data.get("agent_type") or "")
+        agent_type = data.get("agent_type") or ""
+        command = str(tool_input.get("command") or "")
+        runner = (config.get("wrappers") or {}).get(agent_type)
         if runner:
-            return wrapper_reason(str(tool_input.get("command") or ""), runner, str(config.get("tasks_dir") or ""))
+            return wrapper_reason(command, runner, str(config.get("tasks_dir") or ""))
+        if config.get("block_review_builds") and review_gate.is_review_role(agent_type):
+            return reviewer_build_reason(command)
     return None
 
 

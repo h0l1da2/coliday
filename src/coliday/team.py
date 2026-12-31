@@ -117,7 +117,7 @@ DEFAULT_AGENTS: dict[str, dict] = {
         "description": "구현 후 변경 사항을 리뷰한다. 코드 변경 뒤에는 항상 사용.",
         "prompt": "너는 코드 리뷰어다. 코드를 수정하지 않는다.\n"
         + _PROJECT_CONTEXT
-        + "\n`git diff` 와 `git status` 로 변경을 확인하고 호출부·데이터 흐름·테스트까지 추적한다.\n"
+        + "\n변경을 확인하고 호출부·데이터 흐름·테스트까지 추적한다 (diff 를 보는 방법은 아래 '리뷰 담당 규칙'을 따른다).\n"
         "발견사항은 한 항목에 한 문제만, 심각도([P0] 보안·데이터 손실, [P1] 주요 기능 실패, "
         "[P2] 특정 조건 오류·회귀, [P3] 개선)와 파일:라인, 발생 조건, 영향, 수정 방향을 한국어로 적는다.\n"
         "확실하지 않으면 질문으로 구분한다. 문제가 없으면 검토 범위를 요약한다.\n"
@@ -174,7 +174,19 @@ _LEAD_LIGHT_RULE = f"""\
 테스트 분담 (작업 크기와 상관없이):
 - 구현 담당은 바꾼 코드와 직접 관련된 테스트만 돌린다. 전체 테스트·통합테스트 전체는 검증 담당만 돌린다.
 - 리뷰 담당은 테스트·빌드를 돌리지 않고 코드를 읽어 리뷰한다. 이미 받은 검증 결과가 있으면(재리뷰 등) 리뷰 명세에 그 요약을 넣는다.
+- 검증 담당이 없는 팀이면 전체 테스트는 구현 담당에게 맡긴다.
 - 명세에 "전체 테스트를 돌려라"처럼 이 분담과 다른 지시를 넣지 않는다 (사용자가 요청한 경우는 예외).
+"""
+
+_LEAD_READ_HEADING = "## 파일과 출력 아껴 읽기"
+# 팀장 지시문 뒤에 늘 붙는다. 팀장이 팀원 보고를 확인하려고 파일·diff 를 통째로 다시 읽어 토큰을 낭비하던 것을 줄인다.
+_LEAD_READ_RULE = f"""\
+
+{_LEAD_READ_HEADING}
+팀원 결과를 확인하거나 직접 조사할 때 여러 파일을 통째로 cat 하지 않는다. grep -n 으로 위치를 찾고 필요한 범위만 읽는다
+(sed -n 또는 파일 읽기 도구의 offset·limit). 큰 출력이 파일로 저장됐으면 그 파일도 필요한 부분만 읽는다.
+팀원 보고에 있는 내용(변경 파일, 검사 결과)은 다시 확인하려고 전체 diff 를 읽지 않는다. 의심 가는 파일:라인만 본다.
+사용자 지침의 코드 리뷰 절차는 리뷰 담당을 실행하는 것으로 충족된다. 팀장이 따로 전체 diff 를 다시 리뷰하지 않는다.
 """
 
 # 팀장 지시문 뒤에 늘 붙는다 (사용자가 지시문을 고쳐 써도 빠지지 않는다. 팀원의 '실패했을 때' 규칙과 짝이다).
@@ -220,7 +232,9 @@ def lead_prompt(
 
 
 # 이어서 맡긴 팀원은 이전 맥락을 기억하므로, 그사이 바뀐 파일을 옛 기억대로 다루지 않게 한다.
-_CONTINUE_NOTE = "그사이 다른 팀원이 파일을 고쳤을 수 있으니 바뀐 파일(git status --short, git diff 로 확인)은 다시 읽어라"
+_CONTINUE_NOTE = (
+    "그사이 다른 팀원이 파일을 고쳤을 수 있으니 git status --short, git diff --stat 으로 바뀐 파일을 확인하고 필요한 파일만 다시 읽어라"
+)
 
 
 def _continue_rule(agents: dict[str, dict]) -> str:
@@ -231,7 +245,7 @@ def _continue_rule(agents: dict[str, dict]) -> str:
         "- 리뷰 지적·검사 실패의 재작업은 그 부분을 처음 구현한 팀원에게 SendMessage(to: agentId)로 맡긴다. "
         "재검증도 같은 검증 담당에게 맡긴다. 새 Agent 를 띄우지 않는다.\n"
         "- 재리뷰는 이전 리뷰 담당에게 SendMessage 로 맡기고 \"지난번 지적한 항목의 해결 여부와 그 수정으로 생긴 회귀만\" 보게 한다. "
-        "리뷰 담당에게 보내는 SendMessage 도 리뷰 횟수에 센다.\n"
+        "메시지에 지난 지적 목록(심각도, 파일:라인)을 넣는다. 리뷰 담당에게 보내는 SendMessage 도 리뷰 횟수에 센다.\n"
         f"- 이어 맡기는 메시지에는 고칠 항목(심각도, 파일:라인)과 \"{_CONTINUE_NOTE}\" 를 넣는다.\n"
         "- 실행 중인 팀원에게 보낸 메시지는 그 팀원의 다음 차례에 전달되니 완료 알림을 기다린다. 같은 메시지를 다시 보내지 않는다.\n"
         "- SendMessage 가 실패하면(팀원을 찾지 못함 등) 새 Agent 를 띄우되, 명세에 이전 보고의 핵심"
@@ -258,9 +272,9 @@ def _render_lead(template: str | None, section: str, max_attempts: int, artifact
     if TEAM_PLACEHOLDER not in text:  # 자리를 지운 지시문에도 팀원 목록은 넣는다 (없으면 맡길 방법을 모른다)
         text += f"\n{TEAM_PLACEHOLDER}\n"
     # 예전 기본 지시문을 고쳐 쓴 것에는 옛 규칙이 들어 있다: 빼고 지금 규칙을 붙인다
-    for heading in (_REVIEW_HEADING, _FAILURE_HEADING, _LIGHT_HEADING):
+    for heading in (_REVIEW_HEADING, _FAILURE_HEADING, _LIGHT_HEADING, _LEAD_READ_HEADING):
         text = _without_section(text, heading)
-    text += _LEAD_REVIEW_RULE + _LEAD_LIGHT_RULE + _LEAD_FAILURE_RULE
+    text += _LEAD_REVIEW_RULE + _LEAD_LIGHT_RULE + _LEAD_READ_RULE + _LEAD_FAILURE_RULE
     text = text.replace(_N, str(max_attempts)).replace(TEAM_PLACEHOLDER, section.strip())
     return text + _LEAD_ARTIFACTS_RULE.replace("{artifacts}", artifacts) if artifacts else text
 
@@ -291,6 +305,60 @@ _MEMBER_RETRY_RULE = """\
 코드가 아니라 실행 환경 때문에 막힌 것 같으면(권한 거부, Operation not permitted, 도구·런타임 초기화 실패 등) 그렇게 적는다:
 막힌 명령과 오류 원문을 그대로 붙인다. 그래야 팀장과 사용자가 원인을 찾는다.
 """
+
+# 모든 팀원 지침에 늘 붙는다 (team.json 으로 prompt 를 바꿔도). 파일·출력을 통째로 읽어 토큰을 낭비하던 것을 줄인다.
+_MEMBER_READ_RULE = """\
+
+## 파일과 출력은 필요한 만큼만 읽는다
+- 여러 파일을 `cat a b c` 처럼 통째로 읽지 않는다. 먼저 `grep -n`(또는 rg -n)으로 위치를 찾고, `sed -n '120,180p' <파일>` 이나
+  파일 읽기 도구의 offset·limit 으로 필요한 범위만 읽는다. 파일 전체가 꼭 필요할 때만 한 파일씩 읽는다.
+- 빌드·테스트 출력은 통째로 보지 않는다: `… 2>&1 | tail -n 60`, 실패만 `grep -nE 'FAIL|ERROR|Exception' | head` 처럼 줄여 본다.
+- 출력이 너무 커서 파일로 저장됐다는 안내가 나오면 그 파일을 통째로 다시 읽지 말고 grep -n 으로 찾아 필요한 부분만 읽는다.
+- 이미 읽은 범위를 다시 읽지 않는다 (다른 팀원이 고쳤을 수 있는 파일은 예외).
+"""
+
+# 리뷰 담당(이름에 review 가 든 역할)에게 붙는다. 빌드 금지 줄은 검증 담당이 있는 팀에서만 넣는다
+# (없으면 전체 검증을 할 팀원이 없어지므로 리뷰 담당이 필요하면 테스트를 돌릴 수 있게 둔다).
+_MEMBER_REVIEW_HEADING = "\n## 리뷰 담당 규칙\n"
+_MEMBER_REVIEW_NO_BUILD = """\
+- 빌드·테스트·린트(gradlew, mvn, npm test/build, pytest, go test 등)는 실행하지 않는다. 검증 담당이 돌린다.
+  실행해 봐야 가릴 수 있는 의심은 질문으로 적고 확인할 테스트를 쓴다.
+"""
+_MEMBER_REVIEW_DIFF = """\
+- 먼저 `git status --short` 와 `git diff --stat` 으로 변경 범위를 보고, 리뷰할 파일만 `git diff -- <파일>` 로 본다
+  (전체 `git diff` 를 한 번에 출력하지 않는다).
+- 재리뷰(이어 맡긴 메시지)는 지난번 지적한 파일:라인과 그 수정이 닿는 호출부만 본다. 이미 본 diff 전체를 다시 출력하지 않는다.
+"""
+
+
+def has_verifier(agents: dict) -> bool:
+    """팀에 검증 담당(이름에 verif 가 든 역할)이 있는지. 없으면 리뷰 담당의 빌드·테스트 금지를 풀어야 한다."""
+    return any("verif" in str(name).lower() for name in (agents or {}))
+
+
+def _member_review_rule(verifier: bool) -> str:
+    return _MEMBER_REVIEW_HEADING + (_MEMBER_REVIEW_NO_BUILD if verifier else "") + _MEMBER_REVIEW_DIFF
+
+
+# 리뷰 역할이 아니고 파일을 고칠 수 있는 팀원에게 붙는다. 사용자 지침의 "만든 뒤 리뷰" 절차를 구현 담당이 중복해 토큰을 쓰지 않게 한다.
+_MEMBER_NO_SELF_REVIEW_RULE = """\
+
+## 리뷰는 리뷰 담당이 한다
+사용자 지침(CLAUDE.md 등)에 "코드를 만든 뒤 리뷰한다"는 절차가 있어도, 이 팀에서는 리뷰 담당이 그 절차를 맡는다.
+너는 자기 변경을 따로 리뷰하거나 리뷰 코멘트·심각도 목록을 쓰지 않고, 명세 구현과 관련 테스트까지만 한 뒤 보고한다.
+사용자 지침의 코딩 규칙(스타일, 금지 사항, 테스트 작성 방식 등)은 그대로 따른다.
+"""
+
+
+def _is_review_role(role: str | None) -> bool:
+    """review_gate.is_review_role 과 같은 판정 (review_gate 가 team 을 import 하므로 여기 따로 둔다)."""
+    return bool(role) and "review" in str(role).lower()
+
+
+def _can_write(spec: dict) -> bool:
+    """tools 키가 없거나(모든 도구) Edit·Write 가 있으면 파일을 고칠 수 있는 팀원이다."""
+    tools = spec.get("tools")
+    return tools is None or any(t in ("Edit", "Write") for t in tools)
 
 
 ARTIFACTS_PLACEHOLDER = "<작업별 결과물 폴더>"
@@ -678,6 +746,7 @@ def resolve_agents(
     정의에 없는 팀원의 설정은 무시한다.
     """
     out: dict[str, dict] = {}
+    review_rule = _member_review_rule(has_verifier(agents))
     for name, spec in agents.items():
         spec = dict(spec) if isinstance(spec, dict) else {}
         model = member_model(models, name, spec.get("model"))
@@ -685,7 +754,12 @@ def resolve_agents(
             spec["model"] = model
         else:
             spec.pop("model", None)  # Claude 기본: 팀장 모델을 따른다
-        spec["prompt"] = str(spec.get("prompt") or "").rstrip() + "\n" + _MEMBER_RETRY_RULE.replace(_N, str(max_attempts))
+        spec["prompt"] = str(spec.get("prompt") or "").rstrip() + "\n" + _MEMBER_READ_RULE
+        if _is_review_role(name):
+            spec["prompt"] += review_rule
+        elif _can_write(spec):
+            spec["prompt"] += _MEMBER_NO_SELF_REVIEW_RULE
+        spec["prompt"] += _MEMBER_RETRY_RULE.replace(_N, str(max_attempts))
         if artifacts and codex_sandbox(spec) == "workspace-write":  # 설계·리뷰처럼 읽기만 하는 역할은 뺀다
             spec["prompt"] += _MEMBER_ARTIFACTS_RULE.replace("{artifacts}", artifacts)
         out[name] = spec

@@ -6,7 +6,8 @@ import sys
 import threading
 from pathlib import Path
 
-from coliday import hooks, review_gate, team
+from coliday import cli, config, hooks, review_gate, team
+from test_cli import env, repo  # noqa: F401 (fixture)
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -88,6 +89,83 @@ def test_codex_래퍼는_정해진_bash_명령만_실행할_수_있다(tmp_path)
     assert hooks.decide(config, bash("verifier", "pgrep -f x")) is not None
     assert hooks.decide(config, bash("coder", "pgrep -f x")) is None        # 래퍼가 아닌 팀원과 팀장은 막지 않는다
     assert hooks.decide(config, bash(None, "pgrep -f x")) is None
+
+
+def test_worker는_검증_담당이_있을_때만_리뷰_빌드_차단을_켠다(env, repo):
+    cfg = config.load()
+    assert cli.main(["run", "x", "-C", str(repo)]) == 0
+    assert json.loads((cfg.job_dir(1) / "hooks.json").read_text())["block_review_builds"] is True
+    cfg.team_path.write_text(json.dumps({"agents": {"verifier": None}}))
+    assert cli.main(["run", "y", "-C", str(repo)]) == 0
+    assert json.loads((cfg.job_dir(2) / "hooks.json").read_text())["block_review_builds"] is False
+
+
+def test_리뷰_빌드_차단은_기본적으로_꺼져_있다(tmp_path):
+    path = tmp_path / "hooks.json"
+    hooks.write_config(path, review_counter=tmp_path / "counter.json", wrappers={}, tasks_dir=str(tmp_path))
+    cfg = json.loads(path.read_text())
+    assert cfg["block_review_builds"] is False
+    bash = {"tool_name": "Bash", "agent_type": "reviewer", "tool_input": {"command": "./gradlew test"}}
+    assert hooks.decide(cfg, bash) is None
+    assert hooks.decide({}, bash) is None
+    assert hooks.decide({"block_review_builds": True}, bash) is not None
+
+
+def test_리뷰_담당의_빌드와_테스트는_막고_코드_조회는_허용한다():
+    def review(command):
+        bash = {"tool_name": "Bash", "agent_type": "reviewer", "tool_input": {"command": command}}
+        return hooks.decide({"block_review_builds": True}, bash)
+
+    blocked = [
+        "./gradlew test", "cd a && ./gradlew build", "JAVA_HOME=x ./gradlew test",
+        "uv run pytest -q", "npm run build", "go test ./...",
+        "ls || time env A=b cargo vet", "cd a; ./mvnw verify", "cat x | npx tsc",
+        "git status\npython3 -m unittest", "poetry run tox", "pnpm lint", "make", "pytest -k 'a|b'",
+        "uv run python -m pytest", "poetry run python3 -m unittest", "timeout 600 ./gradlew test",
+        "nohup .venv/bin/pytest", "ls & cargo check", "cd a&&pytest -k 'broken",
+        "cat <<EOF\nhello\nEOF\n./gradlew test", "make <<EOF\ntext\nEOF",
+    ]
+    for command in blocked:
+        assert review(command) == (
+            "coliday: 리뷰 담당은 빌드·테스트를 실행하지 않습니다 (검증 담당이 돌립니다). "
+            "코드를 읽어 리뷰하고, 실행해야 가릴 수 있는 의심은 질문으로 적으세요."
+        ), command
+    for command in [
+        "git diff --stat", "git diff -- a.py", "grep -n gradle build.gradle", "cat build.gradle",
+        "sed -n 1,20p x", "cd a && ls", "grep ./gradlew README.md", "go version", "grep -E 'a|make|b' x",
+        "cat <<'EOF'\npytest -q\n./gradlew test\nEOF\nls", "cat <<- END\n\tcargo check\n\tEND",
+        "uv run python -m json.tool", "timeout 3 grep pytest x", "go check", "git diff 'broken",
+    ]:
+        assert review(command) is None, command
+
+
+def test_따옴표_안의_줄바꿈은_새_명령을_시작하지_않는다():
+    for command in [
+        'grep -n "a\nmake b" x', 'python3 -c "import x\npytest_stuff()"',
+        "grep 'a\npytest -q' x", 'grep "a\\"b\nmake c" x',
+        "cat <<EOF\n'열린 따옴표\nmake b\nEOF\nls",
+    ]:
+        assert hooks.reviewer_build_reason(command) is None, command
+    for command in [
+        'echo "a\nb"\npytest', "echo 'a\nb' && make", 'grep "broken\npytest',
+        'cat <<EOF\n"열린 따옴표\nEOF\npytest\necho "끝"',
+    ]:
+        assert hooks.reviewer_build_reason(command) is not None, command
+
+
+def test_리뷰_담당이_아니면_빌드를_허용하고_래퍼는_허용_목록을_우선한다():
+    bash = {"tool_name": "Bash", "tool_input": {"command": "./gradlew test"}}
+    cfg = {"block_review_builds": True}
+    assert hooks.decide(cfg, bash) is None  # 팀장
+    for role in ("coder", "verifier"):
+        assert hooks.decide(cfg, {**bash, "agent_type": role}) is None
+    assert hooks.decide(cfg, {**bash, "agent_type": "security-Reviewer"}) is not None
+
+    config = {**cfg, "wrappers": {"reviewer": "/runner"}, "tasks_dir": "/tasks"}
+    reviewer = {**bash, "agent_type": "reviewer"}
+    reason = hooks.decide(config, reviewer)
+    assert reason and "Codex 래퍼" in reason
+    assert hooks.decide(config, {**reviewer, "tool_input": {"command": "/runner /tasks/spec.md"}}) is None
 
 
 def test_codex_래퍼는_이전_세션을_이어_실행하는_resume_명령만_더_쓸_수_있다():
